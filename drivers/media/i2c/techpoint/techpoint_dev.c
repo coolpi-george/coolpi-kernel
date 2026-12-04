@@ -296,6 +296,325 @@ static __maybe_unused int auto_detect_channel_fmt(struct techpoint *techpoint)
 	return 0;
 }
 
+/*
+ * TP9950：寄存器 0x03 只有在对应制式被真正编程进芯片以后才会给出有效值，
+ * 冷启动时芯片未编程 → 0x03 恒为 0x0f(OTHER)。所以这里按候选制式依次
+ * 编程 → 等锁定 → 回读 0x03，第一个能锁住的制式即为输入真实制式。
+ * 返回 0 = 拿到有效制式；-ENOLCK = 扫完所有候选仍锁不住（无信号），
+ * 上层据此拒绝起流（"拿不到分辨率就不推流"）。
+ */
+static int techpoint_mode_from_reso(struct techpoint *techpoint,
+				    enum techpoint_support_reso reso)
+{
+	struct i2c_client *client = techpoint->client;
+	int i, w, h;
+
+	switch (reso) {
+	case TECHPOINT_S_RESO_PAL:
+		/* PAL 576i：每场 960x288，隔行整帧 960x576 */
+		w = 960; h = 576;
+		break;
+	case TECHPOINT_S_RESO_NTSC:
+		/* NTSC 480i：每场 960x240，隔行整帧 960x480 */
+		w = 960; h = 480;
+		break;
+	case TECHPOINT_S_RESO_1080P_25:
+	case TECHPOINT_S_RESO_1080P_30:
+		w = 1920; h = 1080;
+		break;
+	case TECHPOINT_S_RESO_720P_25:
+	case TECHPOINT_S_RESO_720P_30:
+		w = 1280; h = 720;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	for (i = 0; i < techpoint->video_modes_num; i++) {
+		if (techpoint->video_modes[i].width == w &&
+		    techpoint->video_modes[i].height == h) {
+			techpoint->cur_video_mode = &techpoint->video_modes[i];
+			dev_info(&client->dev, "detected std -> %dx%d\n", w, h);
+			return 0;
+		}
+	}
+
+	dev_info(&client->dev,
+		 "detected std %dx%d but no matching video mode\n", w, h);
+	return -EINVAL;
+}
+
+/*
+ * 0x03 单次读会闪：刚切完候选配置的瞬间常读到旧值/中间值，导致 AHD 通道
+ * 偶尔被判成 SD（pad 落成 960x576，抓 1280x720 直接 not-negotiated）。
+ * 这里连采 4 次、要求完全一致才认为可信。
+ */
+static int tp9950_sample_cvstd(struct i2c_client *client, int ch, u8 *out)
+{
+	u8 v[4] = { 0, 0, 0, 0 };
+	u32 i;
+
+	techpoint_write_reg(client, 0x40, ch);
+	for (i = 0; i < ARRAY_SIZE(v); i++) {
+		if (i)
+			msleep(30);
+		if (techpoint_read_reg(client, 0x03, &v[i]))
+			return -EIO;
+		if (i && v[i] != v[0]) {
+			dev_info(&client->dev,
+				 "cvstd unstable 0x%02x 0x%02x 0x%02x 0x%02x\n",
+				 v[0], v[1], v[2], v[3]);
+			return -EAGAIN;
+		}
+	}
+
+	*out = v[0];
+	return 0;
+}
+
+int techpoint_detect_video_mode(struct techpoint *techpoint)
+{
+	struct i2c_client *client = techpoint->client;
+	static const enum techpoint_support_reso cands[] = {
+		TECHPOINT_S_RESO_PAL,
+		TECHPOINT_S_RESO_NTSC,
+		TECHPOINT_S_RESO_720P_25,
+		TECHPOINT_S_RESO_1080P_25,
+	};
+	enum techpoint_support_reso reso;
+	u32 i;
+	int ret;
+
+	if (techpoint->chip_id != CHIP_TP9950)
+		return 0;
+
+	techpoint->std_locked = false;
+
+	for (i = 0; i < ARRAY_SIZE(cands); i++) {
+		u8 stat = 0, fmt = 0;
+
+		mutex_lock(&reg_sem);
+		tp9950_set_channel_reso(client, 0, cands[i]);
+		mutex_unlock(&reg_sem);
+
+		msleep(300);
+
+		mutex_lock(&reg_sem);
+		techpoint_read_reg(client, 0x01, &stat);
+		ret = tp9950_sample_cvstd(client, 0, &fmt);
+		if (!ret)
+			reso = tp9950_cvstd_to_reso(client, fmt);
+		mutex_unlock(&reg_sem);
+
+		if (ret)
+			continue;
+
+		dev_info(&client->dev,
+			 "probe cand %d: status 0x%02x fmt 0x%02x reso %d\n",
+			 cands[i], stat, fmt, reso);
+
+		/*
+		 * 0x03 里的 SD 位只说明"是 CVBS/标清输入"，不区分 PAL/NTSC。
+		 * 这种情况按当前正在尝试的候选制式算数（PAL 候选 → PAL 模式）。
+		 */
+		if (reso == TECHPOINT_S_RESO_SD) {
+			ret = techpoint_mode_from_reso(techpoint, cands[i]);
+			if (!ret) {
+				techpoint->std_locked = true;
+				dev_info(&client->dev,
+					 "input standard locked (SD -> %d)\n", cands[i]);
+				return 0;
+			}
+			continue;
+		}
+
+		if (reso == TECHPOINT_S_RESO_NUMS)
+			continue;
+
+		ret = techpoint_mode_from_reso(techpoint, reso);
+		if (!ret) {
+			/*
+			 * 0x03 报的是"输入制式"，跟当前压进去的候选配置无关：
+			 * AHD 720P25 在 PAL 候选下就已经报 reso=720P25，此时芯片
+			 * 实际还停在 PAL 配置上（输出 960 宽），直接按 1280x720 起流
+			 * 就会 csi size err。所以必须把检测出来的制式真正下发一次。
+			 */
+			mutex_lock(&reg_sem);
+			tp9950_set_channel_reso(client, 0, reso);
+			mutex_unlock(&reg_sem);
+			msleep(200);
+			techpoint->std_locked = true;
+			dev_info(&client->dev, "input standard locked (cfg reso %d)\n",
+				 reso);
+			return 0;
+		}
+	}
+
+	dev_info(&client->dev, "no valid input standard on any candidate\n");
+	return -ENOLCK;
+}
+
+int techpoint_detect_sd_signal(struct techpoint *techpoint)
+{
+	struct i2c_client *client = techpoint->client;
+	u8 fmt = 0;
+	int ret;
+
+	if (techpoint->chip_id != CHIP_TP9950)
+		return 1;
+
+	mutex_lock(&reg_sem);
+	tp9950_set_channel_reso(client, 0, TECHPOINT_S_RESO_PAL);
+	mutex_unlock(&reg_sem);
+
+	msleep(300);
+
+	mutex_lock(&reg_sem);
+	techpoint_write_reg(client, PAGE_REG, 0);
+	ret = techpoint_read_reg(client, 0x03, &fmt);
+	mutex_unlock(&reg_sem);
+
+	if (ret < 0) {
+		dev_warn(&client->dev, "sd probe read failed: %d\n", ret);
+		return ret;
+	}
+
+	techpoint->sd_signal = ((fmt & 0x7) == TP9950_CVSTD_SD);
+	dev_info(&client->dev, "sd probe: fmt 0x%02x sd %d\n",
+		 fmt, techpoint->sd_signal);
+
+	return techpoint->sd_signal ? 1 : 0;
+}
+
+void techpoint_get_input_status_raw(struct techpoint *techpoint, u8 *st,
+				    u8 *fmt)
+{
+	struct i2c_client *client = techpoint->client;
+
+	if (!st || !fmt)
+		return;
+
+	mutex_lock(&reg_sem);
+	techpoint_write_reg(client, PAGE_REG, 0);
+	techpoint_read_reg(client, INPUT_STATUS_REG, st);
+	techpoint_read_reg(client, 0x03, fmt);
+	mutex_unlock(&reg_sem);
+}
+
+/*
+ * signal_fast 首次读取前的引导：冷启动芯片未被编程，0x03 恒为 0x0f(OTHER)，
+ * 有源也读不出来。这里按 PAL 默认配置一次（只写寄存器、不碰 CSI/streaming），
+ * 之后 0x03 才会随真实输入变化，用户态就能每秒轮询做实时有源侦测。
+ */
+void techpoint_fast_boot(struct techpoint *techpoint)
+{
+	struct i2c_client *client;
+
+	if (!techpoint || techpoint->chip_id != CHIP_TP9950)
+		return;
+	if (techpoint->fast_booted || techpoint->streaming)
+		return;
+
+	client = techpoint->client;
+	mutex_lock(&reg_sem);
+	tp9950_set_channel_reso(client, 0, TECHPOINT_S_RESO_PAL);
+	mutex_unlock(&reg_sem);
+	techpoint->fast_booted = true;
+	msleep(200);
+
+	dev_info(&client->dev, "fast boot: chip set to PAL default\n");
+}
+
+static bool tp9950_probe_matched(const struct tp9950_probe_sample *s,
+				 u8 expect_code)
+{
+	int j;
+
+	for (j = 1; j < 4; j++)
+		if (s->fmt[j] != s->fmt[0])
+			return false;
+
+	return (s->fmt[0] & 0x7) == expect_code;
+}
+
+int techpoint_probe_candidates(struct techpoint *techpoint,
+			       struct tp9950_probe_sample *sd,
+			       struct tp9950_probe_sample *p720,
+			       struct tp9950_probe_sample *p1080)
+{
+	struct i2c_client *client = techpoint->client;
+	static const enum techpoint_support_reso cands[3] = {
+		TECHPOINT_S_RESO_PAL,
+		TECHPOINT_S_RESO_720P_25,
+		TECHPOINT_S_RESO_1080P_25,
+	};
+	struct tp9950_probe_sample *out[3] = { sd, p720, p1080 };
+	int apply;
+	int i, j, ret;
+
+	if (techpoint->chip_id != CHIP_TP9950)
+		return -EINVAL;
+
+	for (i = 0; i < 3; i++) {
+		mutex_lock(&reg_sem);
+		tp9950_set_channel_reso(client, 0, cands[i]);
+		mutex_unlock(&reg_sem);
+
+		msleep(250);
+
+		for (j = 0; j < 4; j++) {
+			mutex_lock(&reg_sem);
+			techpoint_write_reg(client, PAGE_REG, 0);
+			ret = techpoint_read_reg(client, 0x03, &out[i]->fmt[j]);
+			if (j == 0)
+				techpoint_read_reg(client, INPUT_STATUS_REG,
+						   &out[i]->st);
+			mutex_unlock(&reg_sem);
+
+			if (ret < 0) {
+				dev_warn(&client->dev,
+					 "probe cand %d read failed: %d\n",
+					 cands[i], ret);
+				return ret;
+			}
+			msleep(30);
+		}
+	}
+
+	/*
+	 * 采样完芯片停在 1080P_25 配置上，而 cur_video_mode 还是开机默认的 PAL。
+	 * 这样用户态带 1280x720 的 caps 在 TRY_FMT 阶段就被拒（not-negotiated），
+	 * 根本走不到 s_fmt 的制式检测。所以这里直接把"判出来的制式"写进芯片，
+	 * 并把 cur_video_mode 定下来：
+	 *   sd 候选采到 SD 码 → PAL 模式；720 候选采到 720P25 → 720 模式；余同。
+	 * 全部不匹配 = 无信号，保持芯片回到 PAL 默认配置。
+	 */
+	apply = -1;
+	if (tp9950_probe_matched(sd, TP9950_CVSTD_SD))
+		apply = TECHPOINT_S_RESO_PAL;
+	else if (tp9950_probe_matched(p720, TP9950_CVSTD_720P_25))
+		apply = TECHPOINT_S_RESO_720P_25;
+	else if (tp9950_probe_matched(p1080, TP9950_CVSTD_1080P_25))
+		apply = TECHPOINT_S_RESO_1080P_25;
+	else
+		apply = TECHPOINT_S_RESO_PAL;
+
+	mutex_lock(&reg_sem);
+	tp9950_set_channel_reso(client, 0, apply);
+	mutex_unlock(&reg_sem);
+	msleep(200);
+
+	if (!techpoint_mode_from_reso(techpoint, apply)) {
+		techpoint->std_locked = (apply != TECHPOINT_S_RESO_PAL) ||
+					tp9950_probe_matched(sd, TP9950_CVSTD_SD);
+		dev_info(&client->dev, "probe applied %d, mode %dx%d\n", apply,
+			 techpoint->cur_video_mode->width,
+			 techpoint->cur_video_mode->height);
+	}
+
+	return 0;
+}
+
 void __techpoint_get_vc_fmt_inf(struct techpoint *techpoint,
 				struct rkmodule_vc_fmt_info *inf)
 {
@@ -418,7 +737,19 @@ int techpoint_start_video_stream(struct techpoint *techpoint)
 		tp9930_pll_reset(techpoint->client);
 	mutex_unlock(&reg_sem);
 
-	auto_detect_channel_fmt(techpoint);
+	/*
+	 * vendor 的 auto_detect_channel_fmt() 对 TP9950 等于空操作：
+	 * 0x03 读不到制式时它会用 reso=OTHER 调 set_channel_reso，等于把芯片
+	 * 的制式配置清掉（每次起流都会丢锁）。改成"先真正锁定制式再起流"。
+	 */
+	if (techpoint->chip_id == CHIP_TP9950) {
+		if (techpoint_detect_video_mode(techpoint)) {
+			dev_err(&client->dev, "no locked input standard\n");
+			return -ENOLCK;
+		}
+	} else {
+		auto_detect_channel_fmt(techpoint);
+	}
 	ret = techpoint_write_array(techpoint->client,
 				    techpoint->cur_video_mode->common_reg_list,
 				    techpoint->cur_video_mode->common_reg_size);
@@ -442,6 +773,7 @@ int techpoint_start_video_stream(struct techpoint *techpoint)
 
 int techpoint_stop_video_stream(struct techpoint *techpoint)
 {
+	techpoint->std_locked = false;
 	detect_thread_stop(techpoint);
 	return 0;
 }

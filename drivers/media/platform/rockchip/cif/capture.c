@@ -4547,6 +4547,7 @@ static int rkcif_csi_stream_start(struct rkcif_stream *stream, unsigned int mode
 	stream->interlaced_bad_frame = false;
 	stream->last_fs_interlaced_phase = 0;
 	stream->last_fe_interlaced_phase = 0;
+	stream->il_field_seq = 0;
 
 	channel = &dev->channels[stream->id];
 	channel->id = stream->id;
@@ -10204,16 +10205,14 @@ static void rkcif_line_wake_up_interlace(struct rkcif_stream *stream,
 	int frame_id = 0;
 	int fe_interlaced_phase = 0;
 
-	if (stream->id == 0)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC0);
-	else if (stream->id == 1)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC1);
-	else if (stream->id == 2)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC2);
-	else if (stream->id == 3)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC3);
+	/*
+	 * 外部解码器（TP9950 等）每"场"发一个 CSI 帧，RK3588 的 VC 帧计数器
+	 * 不按场递增，用它做奇偶相位会永远停在同一个相位、整帧永远拼不起来。
+	 * 这里改用每场自增的软件序号，保证 场0 -> 场1 交替完成一帧。
+	 */
+	frame_id = stream->il_field_seq++;
 
-	if ((frame_id & 0xffff) % 2 == stream->odd_frame_id) {
+	if (frame_id % 2 == stream->odd_frame_id) {
 		//odd frame
 		if (stream->odd_frame_first)
 			fe_interlaced_phase = CIF_CSI_FRAME0_READY;
@@ -10227,9 +10226,6 @@ static void rkcif_line_wake_up_interlace(struct rkcif_stream *stream,
 			fe_interlaced_phase = CIF_CSI_FRAME0_READY;
 	}
 
-	v4l2_dbg(rkcif_debug, 3, &cif_dev->v4l2_dev,
-		 "stream[%d] mipi fe interlace phase %d, frame num 0x%x\n",
-		 stream->id, fe_interlaced_phase, frame_id);
 
 	if (fe_interlaced_phase == CIF_CSI_FRAME1_READY &&
 	    stream->last_fe_interlaced_phase == CIF_CSI_FRAME0_READY) {
@@ -10470,16 +10466,14 @@ static void rkcif_update_stream_interlace(struct rkcif_device *cif_dev,
 	int frame_id = 0;
 	int fe_interlaced_phase = 0;
 
-	if (stream->id == 0)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC0);
-	else if (stream->id == 1)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC1);
-	else if (stream->id == 2)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC2);
-	else if (stream->id == 3)
-		frame_id = rkcif_read_register(cif_dev, CIF_REG_MIPI_FRAME_NUM_VC3);
+	/*
+	 * 外部解码器（TP9950 等）每"场"发一个 CSI 帧，RK3588 的 VC 帧计数器
+	 * 不按场递增，用它做奇偶相位会永远停在同一个相位、整帧永远拼不起来。
+	 * 这里改用每场自增的软件序号，保证 场0 -> 场1 交替完成一帧。
+	 */
+	frame_id = stream->il_field_seq++;
 
-	if ((frame_id & 0xffff) % 2 == stream->odd_frame_id) {
+	if (frame_id % 2 == stream->odd_frame_id) {
 		//odd frame
 		if (stream->odd_frame_first)
 			fe_interlaced_phase = CIF_CSI_FRAME0_READY;
@@ -10493,9 +10487,6 @@ static void rkcif_update_stream_interlace(struct rkcif_device *cif_dev,
 			fe_interlaced_phase = CIF_CSI_FRAME0_READY;
 	}
 
-	v4l2_dbg(rkcif_debug, 3, &cif_dev->v4l2_dev,
-		 "stream[%d] mipi fe interlace phase %d, frame num 0x%x\n",
-		 stream->id, fe_interlaced_phase, frame_id);
 
 	if (!stream->is_line_wake_up) {
 		spin_lock_irqsave(&stream->fps_lock, flags);
@@ -12655,16 +12646,10 @@ static void rkcif_check_mipi_interlaced_frame_id(struct rkcif_stream *stream)
 	unsigned long flags;
 	int buf_offset = 0;
 
-	if (stream->id == 0)
-		frame_id = rkcif_read_register(dev, CIF_REG_MIPI_FRAME_NUM_VC0);
-	else if (stream->id == 1)
-		frame_id = rkcif_read_register(dev, CIF_REG_MIPI_FRAME_NUM_VC1);
-	else if (stream->id == 2)
-		frame_id = rkcif_read_register(dev, CIF_REG_MIPI_FRAME_NUM_VC2);
-	else if (stream->id == 3)
-		frame_id = rkcif_read_register(dev, CIF_REG_MIPI_FRAME_NUM_VC3);
+	/* 与 FE 侧共用同一个软件场序号：FS 只读当前值，FE 用完再自增 */
+	frame_id = stream->il_field_seq;
 
-	if ((frame_id & 0xffff) % 2 == stream->odd_frame_id) {
+	if (frame_id % 2 == stream->odd_frame_id) {
 		//odd frame
 		if (stream->odd_frame_first) {
 			fs_interlaced_phase = CIF_CSI_FRAME0_READY;
@@ -12684,9 +12669,6 @@ static void rkcif_check_mipi_interlaced_frame_id(struct rkcif_stream *stream)
 		}
 	}
 
-	v4l2_dbg(rkcif_debug, 3, &dev->v4l2_dev,
-		 "stream[%d] mipi fs interlace phase %d, frame num 0x%x\n",
-		 stream->id, fs_interlaced_phase, frame_id);
 	if (stream->last_fs_interlaced_phase == 0) {
 		buffer = stream->curr_buf;
 		rkcif_write_buffer(stream, buffer, CIF_CSI_FRAME0_READY, buf_offset);

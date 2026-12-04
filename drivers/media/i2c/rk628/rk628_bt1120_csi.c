@@ -84,6 +84,7 @@ struct rk628_bt1120_csi {
 	struct clk *clk_vop;
 	struct clk *clk_rx_read;
 	struct delayed_work delayed_work_res_change;
+	struct delayed_work video_check_work;
 	struct mutex confctl_mutex;
 	const struct rk628_bt1120_csi_mode *cur_mode;
 	const char *module_facing;
@@ -106,6 +107,11 @@ struct rk628_bt1120_csi {
 	bool bt1120_dual_edge;
 	bool bt1120_yc_swap;
 	bool bt1120_uv_swap;
+	bool video_present;
+	/* decoder (BT1120 capture) enabled so 0x130 can measure the input */
+	bool decoder_ready;
+	/* consecutive samples disagreeing with video_present */
+	u8 present_streak;
 };
 
 struct rk628_bt1120_csi_mode {
@@ -224,8 +230,10 @@ static int rk628_bt1120_csi_s_dv_timings(struct v4l2_subdev *sd,
 				 struct v4l2_dv_timings *timings);
 static int mipi_dphy_power_on(struct rk628_bt1120_csi *csi);
 static void mipi_dphy_power_off(struct rk628_bt1120_csi *csi);
-static int rk628_bt1120_csi_format_change(struct v4l2_subdev *sd);
+static bool rk628_bt1120_csi_format_change(struct v4l2_subdev *sd);
 static void enable_stream(struct v4l2_subdev *sd, bool enable);
+static void rk628_bt1120_decoder_enable(struct v4l2_subdev *sd);
+static void rk628_video_check_work(struct work_struct *work);
 static void rk628_bt1120_csi_set_csi(struct v4l2_subdev *sd);
 static void rk628_bt1120_csi_disable_stream(struct v4l2_subdev *sd);
 
@@ -396,6 +404,7 @@ static void rk628_bt1120_decoder_timing_cfg(struct v4l2_subdev *sd)
 	u32 dsp_htotal, dsp_hs_end, dsp_hact_st;
 	u32 dsp_vtotal, dsp_vs_end, dsp_vact_st;
 	u32 dsp_hbor_st, dsp_vbor_st;
+	u32 meas = 0, meas_hres;
 	u16 bor_left = 0, bor_up = 0;
 
 	src_hactive = csi->timings.bt.width;
@@ -418,6 +427,28 @@ static void rk628_bt1120_decoder_timing_cfg(struct v4l2_subdev *sd)
 	dsp_hact_st = dsp_hbor_st + bor_left;
 	dsp_vact_st = dsp_vbor_st + bor_up;
 
+	/*
+	 * Every value below is derived from csi->timings, so the raster the
+	 * decoder is programmed with always matches the stream we run.
+	 * Refuse to latch nonsense instead of freezing a wrong total.
+	 */
+	if (src_hactive < 64 || src_vactive < 64 || dsp_htotal == 0 ||
+	    dsp_vtotal == 0) {
+		dev_warn(csi->dev,
+			 "bt1120: skip dsp timing for invalid %ux%u\n",
+			 src_hactive, src_vactive);
+		return;
+	}
+
+	/* cross-check against the hres the decoder actually measured */
+	if (rk628_i2c_read(csi->rk628, GRF_SYSTEM_STATUS4, &meas) == 0) {
+		meas_hres = (meas >> 16) & 0xfff;
+		if (meas_hres && meas_hres != src_hactive)
+			dev_warn(csi->dev,
+				 "bt1120: measured hres %u != timings %u\n",
+				 meas_hres, src_hactive);
+	}
+
 	if (csi->rk628->version == RK628F_VERSION)
 		rk628_i2c_update_bits(csi->rk628, GRF_RGB_RX_DBG_MEAS0,
 				      RGB_RX_MODET_EN | RGB_RX_DCLK_EN,
@@ -429,6 +460,13 @@ static void rk628_bt1120_decoder_timing_cfg(struct v4l2_subdev *sd)
 	rk628_i2c_write(csi->rk628, GRF_BT1120_TIMING_CTRL2, BT1120_DSP_VS_END(dsp_vs_end) |
 			BT1120_DSP_VTOTAL(dsp_vtotal));
 	rk628_i2c_write(csi->rk628, GRF_BT1120_TIMING_CTRL3, BT1120_DSP_VACT_ST(dsp_vact_st));
+
+	dev_info(csi->dev,
+		 "bt1120 dsp timing %ux%u@%llu: htotal=%u hs_end=%u hact_st=%u vtotal=%u vs_end=%u vact_st=%u\n",
+		 src_hactive, src_vactive,
+		 (unsigned long long)csi->timings.bt.pixelclock,
+		 dsp_htotal, dsp_hs_end, dsp_hact_st,
+		 dsp_vtotal, dsp_vs_end, dsp_vact_st);
 }
 
 static void rk628_bt1120_decoder_enable(struct v4l2_subdev *sd)
@@ -467,6 +505,7 @@ static void rk628_bt1120_decoder_enable(struct v4l2_subdev *sd)
 		rk628_i2c_write(csi->rk628, GRF_BT1120_DCLK_DELAY_CON1, 0);
 	} else {
 		if (csi->rk628->version == RK628F_VERSION) {
+			/* 16bit SDR BT1120 input, FAE default value */
 			rk628_i2c_write(csi->rk628, GRF_BT1120_DCLK_DELAY_CON0,
 					0x10000);
 			rk628_i2c_write(csi->rk628, GRF_BT1120_DCLK_DELAY_CON1, 0);
@@ -774,7 +813,7 @@ static void rk628_bt1120_csi_initial_setup(struct v4l2_subdev *sd)
 	csi->txphy_pwron = true;
 }
 
-static int rk628_bt1120_csi_format_change(struct v4l2_subdev *sd)
+static bool rk628_bt1120_csi_format_change(struct v4l2_subdev *sd)
 {
 	struct rk628_bt1120_csi *csi = to_csi(sd);
 	struct v4l2_dv_timings timings;
@@ -843,6 +882,14 @@ static int rk628_bt1120_csi_s_dv_timings(struct v4l2_subdev *sd,
 
 	csi->timings = *timings;
 	enable_stream(sd, false);
+
+	/*
+	 * The decoder can already be up (video_check_work brings it up once
+	 * without an application streaming). Re-program its raster here so the
+	 * registers never keep the numbers of the previous resolution.
+	 */
+	if (csi->decoder_ready)
+		rk628_bt1120_decoder_timing_cfg(sd);
 
 	return 0;
 }
@@ -1074,8 +1121,8 @@ static int rk628_bt1120_csi_set_fmt(struct v4l2_subdev *sd,
 		return ret;
 
 	switch (code) {
-	case MEDIA_BUS_FMT_UYVY8_2X8:
-		if (csi->plat_data->bus_fmt == MEDIA_BUS_FMT_UYVY8_2X8)
+	case MEDIA_BUS_FMT_YUYV8_2X8:
+		if (csi->plat_data->bus_fmt == MEDIA_BUS_FMT_YUYV8_2X8)
 			break;
 		return -EINVAL;
 	case MEDIA_BUS_FMT_RGB888_1X24:
@@ -1087,7 +1134,7 @@ static int rk628_bt1120_csi_set_fmt(struct v4l2_subdev *sd,
 	}
 
 	if (format->which == V4L2_SUBDEV_FORMAT_TRY) {
-		if (csi->plat_data->bus_fmt == MEDIA_BUS_FMT_UYVY8_2X8)
+		if (csi->plat_data->bus_fmt == MEDIA_BUS_FMT_YUYV8_2X8)
 			return 0;
 
 		*v4l2_subdev_get_try_format(sd, sd_state, format->pad) = format->format;
@@ -1132,6 +1179,125 @@ static void rk628_delayed_work_res_change(struct work_struct *work)
 
 	rk628_bt1120_csi_format_change(sd);
 }
+
+/*
+ * Poll the BT1120 receiver state. GRF_SYSTEM_STATUS4 holds the measured
+ * horizontal active pixels (current / previous frame); it stays 0 until the
+ * receiver sees a valid DE/HS/VS timing, so a non-zero value means video is
+ * present. As soon as video appears the decoder and CSI TX are brought up
+ * automatically, so userspace does not have to reopen the device (this also
+ * recovers the stream after a hot plug).
+ */
+#define RK628_VIDEO_CHECK_MS	1000
+/* samples that must agree before the state is flipped */
+#define RK628_PRESENT_HYST	3
+/* plausible range of the measured active-pixel count */
+#define RK628_HRES_MIN		320
+#define RK628_HRES_MAX		4096
+
+/*
+ * Returns 1 (timing present), 0 (no timing) or -1 (register read failed).
+ * GRF_SYSTEM_STATUS4 keeps the active-pixel count of the current and the
+ * previous line in its two 12-bit halves. With no clock the decoder still
+ * latches random junk, so both halves have to look like a real line length;
+ * anything else (all zero, all ones, only one half valid) is treated as
+ * "no signal".
+ */
+static int rk628_bt1120_input_state(struct rk628_bt1120_csi *csi, u32 *raw)
+{
+	u32 val = 0, cur, prev;
+
+	if (rk628_i2c_read(csi->rk628, GRF_SYSTEM_STATUS4, &val)) {
+		*raw = 0xffffffff;
+		return -1;
+	}
+	*raw = val;
+
+	if (!val || val == 0xffffffff)
+		return 0;
+
+	cur = (val >> 16) & 0xfff;
+	prev = val & 0xfff;
+
+	return (cur >= RK628_HRES_MIN && cur <= RK628_HRES_MAX &&
+		prev >= RK628_HRES_MIN && prev <= RK628_HRES_MAX) ? 1 : 0;
+}
+
+static void rk628_video_check_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct rk628_bt1120_csi *csi = container_of(dwork, struct rk628_bt1120_csi,
+			video_check_work);
+	struct v4l2_subdev *sd = &csi->sd;
+	int st;
+	u32 raw = 0;
+
+	mutex_lock(&csi->confctl_mutex);
+	/*
+	 * GRF_SYSTEM_STATUS4 only reports a line length while the BT1120
+	 * decoder is running, and the decoder is normally programmed from
+	 * stream-on. Bring it up once here (CSI TX stays off) so hot plug can
+	 * be detected without any application holding the node.
+	 */
+	if (!csi->decoder_ready && csi->timings.bt.width >= 64 &&
+	    csi->timings.bt.height >= 64) {
+		rk628_bt1120_decoder_enable(sd);
+		csi->decoder_ready = true;
+	}
+
+	st = rk628_bt1120_input_state(csi, &raw);
+	if (st >= 0) {
+		if (st == (csi->video_present ? 1 : 0)) {
+			csi->present_streak = 0;
+		} else if (++csi->present_streak >= RK628_PRESENT_HYST) {
+			csi->present_streak = 0;
+			csi->video_present = st;
+			v4l2_info(sd, "bt1120 video input %s (0x130=%08x)\n",
+				  st ? "detected, start streaming"
+				     : "lost, stop streaming", raw);
+			enable_stream(sd, st);
+		}
+	}
+	mutex_unlock(&csi->confctl_mutex);
+
+	schedule_delayed_work(&csi->video_check_work,
+			      msecs_to_jiffies(RK628_VIDEO_CHECK_MS));
+}
+
+/*
+ * Read-only status for userspace (board-stream). Same text layout as the
+ * HDMI-RX hdmirx/status file so the existing vms3.sh logic can consume it:
+ *
+ *   status: plugin            <- BT1120 input timing present
+ *   status: plugout           <- input removed
+ *   Timing: 1920x1080p60
+ */
+static ssize_t sdi_status_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	/*
+	 * v4l2_i2c_subdev_init() puts the *subdev* into the client data, not
+	 * the surrounding rk628_bt1120_csi, and the subdev is not the first
+	 * member of that struct - go back through container_of.
+	 */
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct rk628_bt1120_csi *csi;
+	const struct v4l2_bt_timings *bt;
+	u32 w, h, fps;
+
+	if (!sd)
+		return -ENODEV;
+
+	csi = to_csi(sd);
+	bt = &csi->timings.bt;
+	w = bt->width;
+	h = bt->height;
+	fps = fps_calc(bt);
+
+	return sprintf(buf, "status: %s\nTiming: %ux%up%u\n",
+		       csi->video_present ? "plugin" : "plugout", w, h, fps);
+}
+static DEVICE_ATTR_RO(sdi_status);
 
 static long rk628_bt1120_csi_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
@@ -1555,7 +1721,7 @@ put_node:
 }
 
 static const struct rk628_plat_data rk628_bt1120_csi_data = {
-	.bus_fmt = MEDIA_BUS_FMT_UYVY8_2X8,
+	.bus_fmt = MEDIA_BUS_FMT_YUYV8_2X8,
 	.tx_mode = CSI_MODE,
 	.rx_mode = BT1120_MODE,
 };
@@ -1714,7 +1880,7 @@ static int rk628_bt1120_csi_probe(struct i2c_client *client,
 	}
 
 	if (csi->plat_data->tx_mode == CSI_MODE)
-		csi->mbus_fmt_code = MEDIA_BUS_FMT_UYVY8_2X8;
+		csi->mbus_fmt_code = MEDIA_BUS_FMT_YUYV8_2X8;
 
 	memset(facing, 0, sizeof(facing));
 	if (strcmp(csi->module_facing, "back") == 0)
@@ -1725,6 +1891,7 @@ static int rk628_bt1120_csi_probe(struct i2c_client *client,
 	snprintf(sd->name, sizeof(sd->name), "m%02d_%s_%s %s",
 		 csi->module_index, facing,
 		 RK628_BT1120_CSI_NAME, dev_name(sd->dev));
+
 	err = v4l2_async_register_subdev(sd);
 	if (err < 0) {
 		v4l2_err(sd, "v4l2 register subdev failed! err:%d\n", err);
@@ -1733,6 +1900,7 @@ static int rk628_bt1120_csi_probe(struct i2c_client *client,
 
 	INIT_DELAYED_WORK(&csi->delayed_work_res_change,
 			rk628_delayed_work_res_change);
+	INIT_DELAYED_WORK(&csi->video_check_work, rk628_video_check_work);
 
 	rk628_bt1120_csi_initial_setup(sd);
 
@@ -1743,7 +1911,9 @@ static int rk628_bt1120_csi_probe(struct i2c_client *client,
 	}
 	csi->rk628->dual_mipi = false;
 	rk628_debugfs_create(csi->rk628);
+	device_create_file(&client->dev, &dev_attr_sdi_status);
 	schedule_delayed_work(&csi->delayed_work_res_change, msecs_to_jiffies(100));
+	schedule_delayed_work(&csi->video_check_work, msecs_to_jiffies(200));
 	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
 		  client->addr << 1, client->adapter->name);
 
@@ -1769,9 +1939,11 @@ static int rk628_bt1120_csi_remove(struct i2c_client *client)
 {
 	struct rk628_bt1120_csi *csi = i2c_get_clientdata(client);
 
+	device_remove_file(&client->dev, &dev_attr_sdi_status);
 	debugfs_remove_recursive(csi->rk628->debug_dir);
 
 	cancel_delayed_work_sync(&csi->delayed_work_res_change);
+	cancel_delayed_work_sync(&csi->video_check_work);
 
 	if (csi->rxphy_pwron)
 		rk628_rxphy_power_off(csi->rk628);

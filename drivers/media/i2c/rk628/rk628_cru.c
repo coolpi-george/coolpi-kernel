@@ -714,12 +714,17 @@ void rk628_cru_initialize(struct rk628 *rk628)
 
 	rk628_i2c_read(rk628, GRF_SYSTEM_STATUS0, &val);
 	mcu_mode = (val & I2C_ONLY_FLAG) ? 0 : 1;
-	if (mcu_mode) {
-		dev_info(rk628->dev, "RK628 MCU + I2C Mode\n");
-		return;
-	}
 
-	dev_info(rk628->dev, "RK628 I2C Mode Only\n");
+	/*
+	 * The flag only says which mode the chip booted into, it does not mean
+	 * firmware is actually present. On the VMS boards there is no MCU
+	 * firmware at all, yet the flag reads back 0; returning early here
+	 * leaves GPLL/CPLL and the whole clock tree unprogrammed, and every
+	 * later clock write (CGU_BT1120DEC, CSITX) fails with -110. Initialize
+	 * the CRU unconditionally so the BT1120 pipeline can be configured.
+	 */
+	dev_info(rk628->dev, "RK628 %s, force CRU init\n",
+		 mcu_mode ? "MCU + I2C Mode" : "I2C Mode Only");
 	rk628_i2c_write(rk628, CRU_GPLL_CON0, 0xffff701d);
 	mdelay(1);
 	rk628_i2c_write(rk628, CRU_MODE_CON00, 0xffff0004);

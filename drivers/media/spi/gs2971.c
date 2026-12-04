@@ -22,6 +22,8 @@
 #include <linux/uaccess.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
+#include <linux/kstrtox.h>
+#include <linux/string.h>
 
 #define GS2971_VTS_MAX 0x7fff
 
@@ -30,7 +32,8 @@
 #define GS2971_NAME			"GS2971"
 #define GS2971_DEVICE_NAME	"gs2971_bypass"
 
-#define BUF_SIZE 16
+#define BUF_SIZE 32
+#define GS2971_MAX_INST 8
 
 #define CMD_GET_RESOLUTION  _IOR('G', 0, unsigned char)
 /*gs2971获取分辨率寄存器地址：0x006, 最高位1为读，0为写*/
@@ -89,7 +92,68 @@ struct gs2971 {
     char name[BUF_SIZE];
 
     struct device *classdev;
+    u16 dbg_val;
 };
+
+/*
+ * One GS2971A per SDI input means several instances on one or two SPI buses.
+ * Keep a small registry so every chip can be looked up by (bus, chip select)
+ * instead of relying on a single global pointer.
+ */
+struct gs2971_inst {
+	struct gs2971 *gs;
+	unsigned int bus_num;
+	unsigned int chip_select;
+};
+
+static struct gs2971_inst gs2971_insts[GS2971_MAX_INST];
+static struct gs2971 *gs2971_last;	/* legacy single-instance users */
+static DEFINE_MUTEX(gs2971_insts_lock);
+
+static void gs2971_register_instance(struct gs2971 *gs)
+{
+	unsigned int i;
+
+	mutex_lock(&gs2971_insts_lock);
+	for (i = 0; i < GS2971_MAX_INST; i++) {
+		if (gs2971_insts[i].gs)
+			continue;
+		gs2971_insts[i].gs = gs;
+		gs2971_insts[i].bus_num = gs->spi->master->bus_num;
+		gs2971_insts[i].chip_select = gs->spi->chip_select;
+		break;
+	}
+	gs2971_last = gs;
+	mutex_unlock(&gs2971_insts_lock);
+
+	if (i == GS2971_MAX_INST)
+		dev_warn(gs->dev, "too many GS2971 instances, lookup disabled\n");
+}
+
+static void gs2971_unregister_instance(struct gs2971 *gs)
+{
+	unsigned int i;
+
+	mutex_lock(&gs2971_insts_lock);
+	for (i = 0; i < GS2971_MAX_INST; i++) {
+		if (gs2971_insts[i].gs != gs)
+			continue;
+		gs2971_insts[i].gs = NULL;
+		gs2971_insts[i].bus_num = 0;
+		gs2971_insts[i].chip_select = 0;
+		break;
+	}
+	if (gs2971_last == gs) {
+		gs2971_last = NULL;
+		for (i = 0; i < GS2971_MAX_INST; i++) {
+			if (gs2971_insts[i].gs) {
+				gs2971_last = gs2971_insts[i].gs;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&gs2971_insts_lock);
+}
 
 #define to_gs2971(sd) container_of(sd, struct gs2971, subdev)
 
@@ -200,6 +264,257 @@ static unsigned char gs2971_get_resolution(struct gs2971* gs2971)
     }
 
     return val[0];
+}
+
+/*
+ * Raw read of the GS2971A video-format response (command word 0x8006).
+ * Returns both bytes so callers can see every status bit the chip sends.
+ * Exported for the RK628 BT1120->CSI driver, which must know whether an
+ * input is present before it starts streaming.
+ */
+static int __gs2971_read_video_format(struct gs2971 *gs2971, u16 *raw)
+{
+	u8 code[2] = { GS2971_GET_RESOLUTION_ADDR >> 8,
+		       GS2971_GET_RESOLUTION_ADDR & 0xff };
+	u8 val[2] = { 0, 0 };
+	int ret;
+
+	if (!raw)
+		return -EINVAL;
+
+	mutex_lock(&gs2971->mutex);
+	ret = spi_write_then_read(gs2971->spi, code, sizeof(code), val, sizeof(val));
+	mutex_unlock(&gs2971->mutex);
+	if (ret < 0) {
+		dev_err(gs2971->dev, "gs2971 read video format failed: %d\n", ret);
+		return -EIO;
+	}
+
+	*raw = ((u16)val[1] << 8) | val[0];
+
+	return 0;
+}
+
+/*
+ * Read the format of the GS2971A sitting on a specific SPI bus / chip select.
+ * Each SDI channel has its own chip, so this is the API multi-channel users
+ * (RK628 BT1120->CSI) should call.
+ */
+int gs2971_read_video_format_by_bus(unsigned int bus_num, unsigned int chip_select,
+				    u16 *raw)
+{
+	struct gs2971 *gs2971 = NULL;
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&gs2971_insts_lock);
+	for (i = 0; i < GS2971_MAX_INST; i++) {
+		if (gs2971_insts[i].gs &&
+		    gs2971_insts[i].bus_num == bus_num &&
+		    gs2971_insts[i].chip_select == chip_select) {
+			gs2971 = gs2971_insts[i].gs;
+			break;
+		}
+	}
+	if (!gs2971) {
+		mutex_unlock(&gs2971_insts_lock);
+		return -ENODEV;
+	}
+	ret = __gs2971_read_video_format(gs2971, raw);
+	mutex_unlock(&gs2971_insts_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gs2971_read_video_format_by_bus);
+
+/*
+ * Legacy single-instance entry, shared by every SDI channel on multi-channel
+ * boards. Returning the last probed chip alone is wrong: an idle chip reports
+ * 0x1d ("unknown HD") and hides a live one. So scan the registered instances
+ * and prefer the first one that reports a recognised standard, falling back to
+ * the last probed chip when nothing is locked.
+ */
+static bool gs2971_code_is_known(u16 raw)
+{
+	switch (raw & 0xff) {
+	case 0x2b:	/* 1080p60 */
+	case 0x2d:	/* 1080p50 */
+	case 0x0b:	/* 1080p30 */
+	case 0x0d:	/* 1080p25 */
+	case 0x0a:	/* 1080i60 */
+	case 0x0c:	/* 1080i50 */
+	case 0x04:	/* 720p50 */
+	case 0x00:	/* 720p60 */
+	case 0x3c:	/* 3G-SDI, 1080p60 raster */
+		return true;
+	default:
+		return false;
+	}
+}
+
+int gs2971_read_video_format(u16 *raw)
+{
+	struct gs2971 *pick = NULL;
+	u16 val = 0;
+	unsigned int i;
+	int ret;
+
+	if (!raw)
+		return -EINVAL;
+
+	mutex_lock(&gs2971_insts_lock);
+
+	if (!gs2971_last) {
+		mutex_unlock(&gs2971_insts_lock);
+		return -EPROBE_DEFER;
+	}
+
+	for (i = 0; i < GS2971_MAX_INST; i++) {
+		if (!gs2971_insts[i].gs)
+			continue;
+		if (__gs2971_read_video_format(gs2971_insts[i].gs, &val))
+			continue;
+		if (gs2971_code_is_known(val)) {
+			pick = gs2971_insts[i].gs;
+			break;
+		}
+	}
+
+	if (pick) {
+		*raw = val;
+		ret = 0;
+	} else {
+		ret = __gs2971_read_video_format(gs2971_last, raw);
+	}
+
+	mutex_unlock(&gs2971_insts_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gs2971_read_video_format);
+
+/*
+ * Generic 16-bit register read, used by the debug sysfs attribute and by the
+ * probe-time dump. Address bit15 selects read, the chip answers with 16 bits,
+ * low byte first.
+ */
+static int gs2971_read_reg16(struct gs2971 *gs2971, u16 addr, u16 *val)
+{
+	u8 code[2] = { (addr >> 8) & 0xff, addr & 0xff };
+	u8 data[2] = { 0, 0 };
+	int ret;
+
+	mutex_lock(&gs2971->mutex);
+	ret = spi_write_then_read(gs2971->spi, code, sizeof(code), data, sizeof(data));
+	mutex_unlock(&gs2971->mutex);
+	if (ret < 0)
+		return ret;
+
+	*val = ((u16)data[0] << 8) | data[1];
+
+	return 0;
+}
+
+static ssize_t gs2971_reg_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct gs2971 *gs2971 = dev_get_drvdata(dev);
+
+	if (!gs2971)
+		return -ENODEV;
+
+	return sprintf(buf, "0x%04x\n", gs2971->dbg_val);
+}
+
+/*
+ * echo 0x8006 > reg   -> read that register, result shows up here and in dmesg
+ */
+static ssize_t gs2971_reg_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct gs2971 *gs2971 = dev_get_drvdata(dev);
+	u16 addr;
+	u16 val = 0xdead;
+	int ret;
+
+	if (!gs2971)
+		return -ENODEV;
+	if (kstrtou16(buf, 0, &addr))
+		return -EINVAL;
+
+	ret = gs2971_read_reg16(gs2971, addr, &val);
+	if (ret < 0) {
+		dev_err(gs2971->dev, "reg 0x%04x read failed: %d\n", addr, ret);
+		return ret;
+	}
+	gs2971->dbg_val = val;
+	dev_info(gs2971->dev, "reg 0x%04x = 0x%04x\n", addr, val);
+
+	return count;
+}
+static DEVICE_ATTR(reg, 0644, gs2971_reg_show, gs2971_reg_store);
+
+/*
+ * GSPI write: echo "0x06c 0x0020" > regw
+ * Command word = 16-bit address with bit15=0 (write), followed by 16-bit data
+ * MSB first. Needed for registers the chip only exposes by writing, e.g.
+ * 0x06C DEL_LINE_CLK_SEL (PCLK quadrature phase) / DEL_LINE_OFFSET.
+ * The value lands in dbg_val, so "cat reg" shows what was written.
+ */
+static ssize_t gs2971_regw_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct gs2971 *gs2971 = dev_get_drvdata(dev);
+	char abuf[16] = {0};
+	char vbuf[16] = {0};
+	u16 addr = 0;
+	u16 val = 0;
+	u8 data[4];
+	int ret;
+
+	if (!gs2971)
+		return -ENODEV;
+	if (sscanf(buf, "%15s %15s", abuf, vbuf) != 2)
+		return -EINVAL;
+	if (kstrtou16(abuf, 0, &addr) || kstrtou16(vbuf, 0, &val))
+		return -EINVAL;
+
+	data[0] = (addr >> 8) & 0x7f;	/* bit15 = 0 -> write */
+	data[1] = addr & 0xff;
+	data[2] = (val >> 8) & 0xff;
+	data[3] = val & 0xff;
+
+	mutex_lock(&gs2971->mutex);
+	ret = spi_write(gs2971->spi, data, sizeof(data));
+	mutex_unlock(&gs2971->mutex);
+	if (ret < 0) {
+		dev_err(gs2971->dev, "reg 0x%04x write failed: %d\n", addr, ret);
+		return ret;
+	}
+
+	gs2971->dbg_val = val;
+	dev_info(gs2971->dev, "write reg 0x%04x = 0x%04x\n", addr, val);
+
+	return count;
+}
+static DEVICE_ATTR(regw, 0644, gs2971_reg_show, gs2971_regw_store);
+
+static void gs2971_probe_dump(struct gs2971 *gs2971)
+{
+	static const u16 addrs[] = { 0x8000, 0x8001, 0x8002, 0x8006 };
+	u16 val;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(addrs); i++) {
+		ret = gs2971_read_reg16(gs2971, addrs[i], &val);
+		if (ret < 0)
+			dev_info(gs2971->dev, "probe reg 0x%04x read err %d\n",
+				 addrs[i], ret);
+		else
+			dev_info(gs2971->dev, "probe reg 0x%04x = 0x%04x\n",
+				 addrs[i], val);
+	}
 }
 
 static int __gs2971_start_stream(struct gs2971 *gs2971)
@@ -509,12 +824,27 @@ unlock_and_return:
 
 static int __gs2971_power_on(struct gs2971 *gs2971)
 {
+	int ret;
+
+	/*
+	 * The GS2971A runs off an external 27MHz XTAL; until that clock is
+	 * actually enabled its SPI slave port does not answer and reads come
+	 * back as 0xff / 0x00. Four chips share the same clock, the clock
+	 * framework keeps the enable count.
+	 */
+	ret = clk_prepare_enable(gs2971->xvclk);
+	if (ret) {
+		dev_err(gs2971->dev, "failed to enable xvclk: %d\n", ret);
+		return ret;
+	}
+	usleep_range(2000, 3000);
+
 	return 0;
 }
 
 static void __gs2971_power_off(struct gs2971 *gs2971)
 {
-	return;
+	clk_disable_unprepare(gs2971->xvclk);
 }
 
 static int gs2971_runtime_resume(struct device *dev)
@@ -594,14 +924,25 @@ static const struct v4l2_ctrl_ops gs2971_ctrl_ops = {
 
 static int gs2971_reset(struct gs2971* gs2971)
 {
-	gpiod_set_value(gs2971->reset_gpio, 1);
+	if (!gs2971->reset_gpio || IS_ERR(gs2971->reset_gpio))
+		return 0;
+
+	/*
+	 * reset-gpios is GPIO_ACTIVE_LOW: value 1 asserts reset (line driven
+	 * low), value 0 releases it. The chip must be LEFT RELEASED, otherwise
+	 * its SPI slave port never answers and every read returns 0xffff.
+	 */
+	gpiod_set_value_cansleep(gs2971->reset_gpio, 1);
 	usleep_range(300*1000, 310*1000);
-	gpiod_set_value(gs2971->reset_gpio, 0);
-	usleep_range(500*1000, 510*1000);
-	gpiod_set_value(gs2971->reset_gpio, 1);
-	usleep_range(300*1000, 310*1000);
-    
-    return 0;
+	gpiod_set_value_cansleep(gs2971->reset_gpio, 0);
+	/*
+	 * Do not touch the GSPI port immediately after releasing reset: the
+	 * internal PLL / serial output needs time to come up, and talking too
+	 * early returns 0xffff (floating) or 0x0000. Give it one full second.
+	 */
+	msleep(1000);
+
+	return 0;
 }
 
 static int gs2971_fops_open(struct inode* inode, struct file* file){
@@ -665,6 +1006,75 @@ static struct file_operations gs2971_fops = {
     .unlocked_ioctl = gs2971_ioctl,
 };
 
+/*
+ * GSPI is a CPOL=0 / CPHA=0 bus only. Measured on this board: a live chip
+ * returns 0x0100 from 0x001 in mode 0, while mode 1/2/3 return 0xffff /
+ * 0x7fff / 0x8080 garbage. So the mode is pinned to 0 and, instead of
+ * scanning modes, we wait after reset until the chip actually answers.
+ *
+ * The wait also covers the daisy-chain: the chip at the end of the chain is
+ * held in reset by its own probe, which runs later, so the head chip can
+ * legitimately return 0xffff for a few seconds after power-up.
+ */
+static int gs2971_wait_ready(struct gs2971 *gs2971, const char *tag)
+{
+	u16 v = 0;
+	int i;
+
+	for (i = 0; i < 20; i++) {
+		if (!gs2971_read_reg16(gs2971, 0x8001, &v) && v == 0x0100) {
+			dev_info(gs2971->dev, "%s: chip ready after %d ms (0x001=0x%04x)\n",
+				 tag, i * 200, v);
+			return 0;
+		}
+		msleep(200);
+	}
+
+	dev_warn(gs2971->dev, "%s: no answer after reset, last 0x001=0x%04x\n",
+		 tag, v);
+	return -ETIMEDOUT;
+}
+
+/*
+ * SDI parallel bus: the 16-bit data eye on this board is only marginally
+ * stable when PCLK is sampled on its nominal phase - the BT1120 receiver
+ * then duplicates/shifts a couple of pixels per line (visible as doubled
+ * glyph edges and occasional 1-row colour lines). Move PCLK to the
+ * quadrature phase (0x06C bit5 DEL_LINE_CLK_SEL) so the sample point sits
+ * in the middle of the data window. Verified on VMS3: nominal phase gives
+ * ghosting, quadrature is clean.
+ */
+static int gs2971_set_pclk_quadrature(struct gs2971 *gs2971)
+{
+	u16 old = 0xdead;
+	u16 val = 0x0020;	/* bit5 DEL_LINE_CLK_SEL, offset 0 */
+	u8 data[4];
+	int ret;
+
+	/*
+	 * Do NOT read-modify-write: 0x06C comes back as garbage (e.g. 0x01DF)
+	 * on this bus right after reset, and OR-ing bit5 into that value
+	 * produced 0x01FF (offset 31 + bit8), which kills the BT1120 link.
+	 * A blind write of the known-good value is what actually works.
+	 */
+	if (gs2971_read_reg16(gs2971, 0x006c, &old))
+		old = 0xdead;
+
+	data[0] = 0x00;			/* address 0x006C, bit15=0 -> write */
+	data[1] = 0x6c;
+	data[2] = (val >> 8) & 0xff;
+	data[3] = val & 0xff;
+
+	mutex_lock(&gs2971->mutex);
+	ret = spi_write(gs2971->spi, data, sizeof(data));
+	mutex_unlock(&gs2971->mutex);
+
+	dev_info(gs2971->dev, "PCLK quadrature: 0x06c %04x -> %04x (%s)\n",
+		 old, val, ret ? "failed" : "ok");
+
+	return ret;
+}
+
 static int gs2971_probe(struct spi_device* spi)
 {
 	struct device *dev = &spi->dev;
@@ -686,6 +1096,7 @@ static int gs2971_probe(struct spi_device* spi)
 
 	gs2971->spi = spi;
     gs2971->dev = &spi->dev;
+	spi_set_drvdata(spi, gs2971);
 	gs2971->cur_mode = &supported_modes[5];
     handler = &gs2971->ctrl_handler;
 
@@ -779,27 +1190,61 @@ static int gs2971_probe(struct spi_device* spi)
         dev_err(dev, "cdev_add failed ret:%d\n ", ret);
         goto err_cdev_add;
     }
-    if(!gs2971_class){
-        gs2971_class = class_create(THIS_MODULE, GS2971_DEVICE_NAME);
-        if(IS_ERR(gs2971_class)){
-            dev_err(dev, "class_create failed!\n");
-            goto err_cdev_add;
-        }
-    }
+    /*
+     * One chip per SDI input: the sysfs class device and /dev node must be
+     * unique per instance, otherwise the second probe dies with
+     * "cannot create duplicate filename '/class/gs2971_bypass/gs2971_bypass'".
+     * bus 0 / cs 0 keeps the historical name for existing userspace tools.
+     */
+    if (spi->master->bus_num == 0 && spi->chip_select == 0)
+        snprintf(gs2971->name, sizeof(gs2971->name), "%s", GS2971_DEVICE_NAME);
+    else
+        snprintf(gs2971->name, sizeof(gs2971->name), "%s_%d_%d",
+                 GS2971_DEVICE_NAME, spi->master->bus_num, spi->chip_select);
+
     gs2971->classdev = device_create(gs2971_class,
             dev, gs2971->gs2971_devno,
-            0,
-            "%s", GS2971_DEVICE_NAME);
+            gs2971,
+            "%s", gs2971->name);
     if (IS_ERR(gs2971->classdev)) {
-        dev_err(dev, "failed to device_create_with_groups\n");
-        goto err_class_destroy;
+        dev_err(dev, "failed to device_create %s: %ld\n",
+                gs2971->name, PTR_ERR(gs2971->classdev));
+        gs2971->classdev = NULL;
+        goto err_dev_create;
+    }
+    if (device_create_file(gs2971->classdev, &dev_attr_reg)) {
+        dev_warn(dev, "failed to create reg debug attribute\n");
+    }
+    if (device_create_file(gs2971->classdev, &dev_attr_regw)) {
+        dev_warn(dev, "failed to create regw debug attribute\n");
     }
 
-	//芯片复位
-    dev_info(dev, "gs2971 reset\n");
-	gs2971_reset(gs2971);
+	/*
+	 * GSPI is CPOL=0 / CPHA=0 only, pin it here before any transfer so a
+	 * wrong devicetree/board default cannot leak into the first read.
+	 */
+	spi->mode &= ~(SPI_CPOL | SPI_CPHA);
+	spi->bits_per_word = 8;
+	ret = spi_setup(spi);
+	if (ret < 0)
+		dev_err(dev, "spi_setup(mode 0) failed %d\n", ret);
 
-    spi_set_drvdata(spi, gs2971);
+	//芯片复位
+    dev_info(dev, "gs2971 reset (%s, bus %d cs %d)\n", gs2971->name,
+             spi->master->bus_num, spi->chip_select);
+	gs2971_reset(gs2971);
+	/* 复位释放后静置 1s，再重试到芯片应答才继续 */
+	gs2971_wait_ready(gs2971, "probe");
+	gs2971_probe_dump(gs2971);
+
+	{
+		int q = gs2971_set_pclk_quadrature(gs2971);
+
+		if (q)
+			dev_warn(dev, "set PCLK quadrature failed: %d\n", q);
+	}
+
+	gs2971_register_instance(gs2971);
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
@@ -807,8 +1252,8 @@ static int gs2971_probe(struct spi_device* spi)
 
 	return 0;
 
-err_class_destroy:
-    class_destroy(gs2971_class);
+err_dev_create:
+    cdev_del(&gs2971->gs2971_cdev);
 
 err_cdev_add:
     unregister_chrdev_region(gs2971->gs2971_devno, 1);
@@ -828,27 +1273,32 @@ err_free_handler:
 
 static void gs2971_remove(struct spi_device* spi)
 {
-	struct v4l2_subdev *sd = spi_get_drvdata(spi);
-	struct gs2971 *gs2971 = to_gs2971(sd);
+	struct gs2971 *gs2971 = spi_get_drvdata(spi);
+	struct v4l2_subdev *sd = &gs2971->subdev;
+
+	gs2971_unregister_instance(gs2971);
 
 	v4l2_async_unregister_subdev(sd);
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
 #endif
 	v4l2_ctrl_handler_free(&gs2971->ctrl_handler);
-	mutex_destroy(&gs2971->mutex);
+
+	if (gs2971->classdev) {
+		device_remove_file(gs2971->classdev, &dev_attr_reg);
+		device_remove_file(gs2971->classdev, &dev_attr_regw);
+		device_destroy(gs2971_class, gs2971->gs2971_devno);
+		gs2971->classdev = NULL;
+	}
+	cdev_del(&gs2971->gs2971_cdev);
+	unregister_chrdev_region(gs2971->gs2971_devno, 1);
 
 	pm_runtime_disable(&spi->dev);
 	if (!pm_runtime_status_suspended(&spi->dev))
 		__gs2971_power_off(gs2971);
 	pm_runtime_set_suspended(&spi->dev);
 
-    if(gs2971_class){
-        class_destroy(gs2971_class);
-        device_destroy(gs2971_class, gs2971->gs2971_devno);
-        cdev_del(&gs2971->gs2971_cdev);
-        unregister_chrdev_region(gs2971->gs2971_devno, 1);
-    }
+	mutex_destroy(&gs2971->mutex);
 }
 
 #if IS_ENABLED(CONFIG_OF)
@@ -859,24 +1309,58 @@ static const struct of_device_id gs2971_of_match[] = {
 MODULE_DEVICE_TABLE(of, gs2971_of_match);
 #endif
 
+/*
+ * Needed as well as the OF table: without it the SPI core warns
+ * "SPI driver GS2971 has no spi_device_id for semtech,gs2971" on every probe.
+ */
+static const struct spi_device_id gs2971_spi_ids[] = {
+	{ "gs2971", 0 },
+	{ "semtech,gs2971", 0 },
+	{},
+};
+MODULE_DEVICE_TABLE(spi, gs2971_spi_ids);
+
 static struct spi_driver gs2971_spi_driver = {
 	.driver = {
 		.name = GS2971_NAME,
 		.of_match_table = of_match_ptr(gs2971_of_match),
         .owner = THIS_MODULE,
 	},
+	.id_table	= gs2971_spi_ids,
 	.probe		= &gs2971_probe,
 	.remove		= &gs2971_remove,
 };
 
 static int __init gs2971_mod_init(void)
 {
-	return spi_register_driver(&gs2971_spi_driver);
+	int ret;
+
+	/* Created once for the whole driver, removed in gs2971_mod_exit(). */
+	gs2971_class = class_create(THIS_MODULE, GS2971_DEVICE_NAME);
+	if (IS_ERR(gs2971_class)) {
+		pr_err("gs2971: class_create failed: %ld\n", PTR_ERR(gs2971_class));
+		ret = PTR_ERR(gs2971_class);
+		gs2971_class = NULL;
+		return ret;
+	}
+
+	ret = spi_register_driver(&gs2971_spi_driver);
+	if (ret) {
+		pr_err("gs2971: spi_register_driver failed: %d\n", ret);
+		class_destroy(gs2971_class);
+		gs2971_class = NULL;
+	}
+
+	return ret;
 }
 
 static void __exit gs2971_mod_exit(void)
 {
-    return spi_unregister_driver(&gs2971_spi_driver);
+	spi_unregister_driver(&gs2971_spi_driver);
+	if (gs2971_class) {
+		class_destroy(gs2971_class);
+		gs2971_class = NULL;
+	}
 }
 
 device_initcall_sync(gs2971_mod_init);

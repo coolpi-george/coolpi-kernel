@@ -194,7 +194,8 @@
 };
 
 &dmc {
-	auto-freq-en = <1>;
+	auto-freq-en = <0>;
+	/delete-property/ system-status-level;
 	status = "okay";
 };
 
@@ -621,6 +622,10 @@
 };
 
 &csi2_dphy1_hw {
+	status = "okay";
+};
+
+&csi2_dphy1 {
 	status = "okay";
 };
 

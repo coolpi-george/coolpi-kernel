@@ -533,6 +533,8 @@ struct rkcif_stream {
 	int				last_fe_interlaced_phase;
 	int				odd_frame_id;
 	int				odd_frame_first;
+	/* 外部解码器每场一个 CSI 帧：用软件场序号做隔行相位判断 */
+	u32				il_field_seq;
 	unsigned int			crop_mask;
 	/* lock between irq and buf_queue */
 	struct list_head		buf_head;

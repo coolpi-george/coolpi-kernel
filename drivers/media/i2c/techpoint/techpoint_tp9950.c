@@ -12,6 +12,7 @@ static struct techpoint_video_modes supported_modes[] = {
 #if TP9950_DEF_PAL
 	{
 	 .bus_fmt = MEDIA_BUS_FMT_UYVY8_2X8,
+	 /* 模拟 CVBS：芯片输出 576i25 隔行场，rkcif 负责织帧 */
 	 .width = 960,
 	 .height = 576,
 	 .max_fps = {
@@ -19,6 +20,10 @@ static struct techpoint_video_modes supported_modes[] = {
 		     .denominator = 250000,
 		     },
 	 .link_freq_value = TP9950_LINK_FREQ_148M,
+	 .channel_reso = {
+			 TECHPOINT_S_RESO_PAL, TECHPOINT_S_RESO_PAL,
+			 TECHPOINT_S_RESO_PAL, TECHPOINT_S_RESO_PAL,
+			 },
 	 .common_reg_list = NULL,
 	 .common_reg_size = 0,
 	 .bpp = TP9950_BITS_PER_SAMPLE,
@@ -32,13 +37,18 @@ static struct techpoint_video_modes supported_modes[] = {
 #if TP9950_DEF_NTSC
 	{
 	 .bus_fmt = MEDIA_BUS_FMT_UYVY8_2X8,
+	 /* 模拟 CVBS：芯片输出 480i30 隔行场，rkcif 负责织帧 */
 	 .width = 960,
 	 .height = 480,
 	 .max_fps = {
 		     .numerator = 10000,
-		     .denominator = 250000,
+		     .denominator = 300000,
 		     },
 	 .link_freq_value = TP9950_LINK_FREQ_148M,
+	 .channel_reso = {
+			 TECHPOINT_S_RESO_NTSC, TECHPOINT_S_RESO_NTSC,
+			 TECHPOINT_S_RESO_NTSC, TECHPOINT_S_RESO_NTSC,
+			 },
 	 .common_reg_list = NULL,
 	 .common_reg_size = 0,
 	 .bpp = TP9950_BITS_PER_SAMPLE,
@@ -138,7 +148,7 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 {
 	int val = reso;
 
-	dev_info(&client->dev, "##$$ %s", __func__);
+	dev_dbg(&client->dev, "%s reso %d\n", __func__, reso);
 	techpoint_write_reg(client, 0x41, 0x00);
 	techpoint_write_reg(client, 0x40, 0x08);
 	techpoint_write_reg(client, 0x01, 0xf8);
@@ -155,9 +165,6 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 
 	switch (val) {
 	case TECHPOINT_S_RESO_720P_25:
-#if TP9950_DEF_720P
-	default:
-#endif
 		dev_err(&client->dev, "set channel 720P_25\n");
 		techpoint_write_reg(client, 0x02, 0x42);
 		techpoint_write_reg(client, 0x07, 0xc0);
@@ -217,9 +224,6 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 		techpoint_write_reg(client, 0x40, 0x00);
 		break;
 	case TECHPOINT_S_RESO_1080P_25:
-#if TP9950_DEF_1080P
-	default:
-#endif
 		dev_err(&client->dev, "set channel 1080P_25\n");
 		techpoint_write_reg(client, 0x02, 0x40);
 		techpoint_write_reg(client, 0x07, 0xc0);
@@ -282,9 +286,6 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
     /*    techpoint_write_reg(client, 0x41, 0xc0); */
 		break;
 	case TECHPOINT_S_RESO_PAL:
-#if TP9950_DEF_PAL
-	default:
-#endif
 		dev_err(&client->dev, "set channel PAL\n");
 		techpoint_write_reg(client, 0x02, 0x47);
 		techpoint_write_reg(client, 0x07, 0x80);
@@ -328,9 +329,6 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 		techpoint_write_reg(client, 0x40, 0x00);
 		break;
 	case TECHPOINT_S_RESO_NTSC:
-#if TP9950_DEF_NTSC
-	default:
-#endif
 		dev_err(&client->dev, "set channel NTSC\n");
 		techpoint_write_reg(client, 0x02, 0x47);
 		techpoint_write_reg(client, 0x07, 0x80);
@@ -390,43 +388,48 @@ int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 	return 0;
 }
 
+int tp9950_cvstd_to_reso(struct i2c_client *client, u8 detect_fmt)
+{
+	u8 reso = detect_fmt & 0x7;
+
+	switch (reso) {
+	case TP9950_CVSTD_720P_60:
+	case TP9950_CVSTD_720P_50:
+	case TP9950_CVSTD_720P_25:
+		return TECHPOINT_S_RESO_720P_25;
+	case TP9950_CVSTD_720P_30:
+		return TECHPOINT_S_RESO_720P_30;
+	case TP9950_CVSTD_1080P_30:
+		return TECHPOINT_S_RESO_1080P_30;
+	case TP9950_CVSTD_1080P_25:
+		return TECHPOINT_S_RESO_1080P_25;
+	case TP9950_CVSTD_SD:
+		return TECHPOINT_S_RESO_SD;
+	case TP9950_CVSTD_PAL:
+		return TECHPOINT_S_RESO_PAL;
+	case TP9950_CVSTD_NTSC:
+		return TECHPOINT_S_RESO_NTSC;
+	default:
+		/* 0x7 = OTHER：没有锁定或制式不在表内，交给上层按"无信号"处理 */
+		dev_info(&client->dev, "channel cvstd no valid stand (0x%02x)\n",
+			 detect_fmt);
+		return TECHPOINT_S_RESO_NUMS;
+	}
+}
+
 int tp9950_get_channel_reso(struct i2c_client *client, int ch)
 {
 	u8 detect_fmt = 0xff;
-	u8 reso = 0xff;
+	int ret;
 
 	techpoint_write_reg(client, 0x40, ch);
 	techpoint_read_reg(client, 0x03, &detect_fmt);
-	reso = detect_fmt & 0x7;
 
-	switch (reso) {
-	case TP9950_CVSTD_720P_25:
-#if TP9950_DEF_720P
-	default:
-#endif
-		dev_err(&client->dev, "detect channel %d 720P_25\n", ch);
-		return TECHPOINT_S_RESO_720P_25;
-	case TP9950_CVSTD_1080P_25:
-#if TP9950_DEF_1080P
-	default:
-#endif
-		dev_err(&client->dev, "detect channel %d 1080P_25\n", ch);
-		return TECHPOINT_S_RESO_1080P_25;
-	case TP9950_CVSTD_PAL:
-#if TP9950_DEF_PAL
-	default:
-#endif
-		dev_err(&client->dev, "detect channel %d PAL\n", ch);
-		return TECHPOINT_S_RESO_PAL;
-	case TP9950_CVSTD_NTSC:
-#if TP9950_DEF_NTSC
-	default:
-#endif
-		dev_err(&client->dev, "detect channel %d NTSC\n", ch);
-		return TECHPOINT_S_RESO_NTSC;
-	}
+	dev_info(&client->dev, "detect channel %d stand=0x%02x raw=%d\n",
+		 ch, detect_fmt, detect_fmt & 0x7);
 
-	return reso;
+	ret = tp9950_cvstd_to_reso(client, detect_fmt);
+	return ret;
 }
 
 int tp9950_set_quick_stream(struct i2c_client *client, u32 stream)

@@ -11,6 +11,7 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
+#include <linux/delay.h>
 #include "techpoint_dev.h"
 
 #define TECHPOINT_NAME  "techpoint"
@@ -380,21 +381,60 @@ techpoint_find_best_fit(struct techpoint *techpoint,
 	return &techpoint->video_modes[cur_best_fit];
 }
 
+static enum v4l2_field techpoint_mode_field(const struct techpoint_video_modes *mode,
+					    int pad)
+{
+	if (!mode || pad < 0 || pad >= PAD_MAX)
+		return V4L2_FIELD_NONE;
+
+	/* CVBS：芯片按 576i/480i 隔行输出，每场单独一个 CSI 帧。
+	 * 声明 INTERLACED，rkcif 才会把奇偶两场织成整帧。
+	 */
+	switch (mode->channel_reso[pad]) {
+	case TECHPOINT_S_RESO_SD:
+	case TECHPOINT_S_RESO_PAL:
+	case TECHPOINT_S_RESO_NTSC:
+		return V4L2_FIELD_INTERLACED;
+	default:
+		return V4L2_FIELD_NONE;
+	}
+}
+
 static int techpoint_set_fmt(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *sd_state,
 			     struct v4l2_subdev_format *fmt)
 {
 	struct techpoint *techpoint = to_techpoint(sd);
 	struct techpoint_video_modes *mode;
+	int ret;
 
 	mutex_lock(&techpoint->mutex);
 
-	mode = techpoint_find_best_fit(techpoint, fmt);
-	techpoint->cur_video_mode = mode;
+	/*
+	 * TP9950 是模拟解码器：分辨率由输入的制式决定（PAL/NTSC/AHD），
+	 * 必须在 rkcif 配置 buffer 之前（也就是 set_fmt 阶段）就把真实
+	 * 制式读出来并选中对应 video mode，否则 rkcif 会按错的尺寸申请内存，
+	 * 结果就是 MIPI fs/fe 错 + 帧率暴跌 + 断流。
+	 */
+	if (techpoint->chip_id == CHIP_TP9950) {
+		ret = techpoint_detect_video_mode(techpoint);
+		if (ret) {
+			mutex_unlock(&techpoint->mutex);
+			return ret;
+		}
+	}
+
+	if (techpoint->chip_id == CHIP_TP9950) {
+		/* 模拟源：尺寸由检测到的制式决定，不接受上层随便改 */
+		mode = techpoint->cur_video_mode;
+	} else {
+		mode = techpoint_find_best_fit(techpoint, fmt);
+		techpoint->cur_video_mode = mode;
+	}
 	fmt->format.code = mode->bus_fmt;
 	fmt->format.width = mode->width;
 	fmt->format.height = mode->height;
-	fmt->format.field = V4L2_FIELD_NONE;
+	fmt->format.field = techpoint_mode_field(mode, fmt->pad);
 	fmt->format.colorspace = V4L2_COLORSPACE_SRGB;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
@@ -435,12 +475,9 @@ static int techpoint_get_fmt(struct v4l2_subdev *sd,
 		fmt->format.width = mode->width;
 		fmt->format.height = mode->height;
 		fmt->format.code = mode->bus_fmt;
-		fmt->format.field = V4L2_FIELD_NONE;
-		if (fmt->pad < PAD_MAX) {
-			if (mode->channel_reso[fmt->pad] == TECHPOINT_S_RESO_SD)
-				fmt->format.field = V4L2_FIELD_INTERLACED;
+		fmt->format.field = techpoint_mode_field(mode, fmt->pad);
+		if (fmt->pad < PAD_MAX)
 			fmt->reserved[0] = mode->vc[fmt->pad];
-		}
 	}
 	mutex_unlock(&techpoint->mutex);
 
@@ -806,10 +843,20 @@ static int techpoint_stream(struct v4l2_subdev *sd, int on)
 	if (techpoint->streaming == on)
 		goto unlock;
 
-	if (on)
+	if (on) {
+		/* 拿不到有效制式就不许起流，避免按错尺寸跑出坏画面 */
+		if (techpoint->chip_id == CHIP_TP9950 &&
+		    !techpoint->std_locked &&
+		    techpoint_detect_video_mode(techpoint)) {
+			dev_err(&client->dev,
+				"no valid input standard, refuse to stream\n");
+			mutex_unlock(&techpoint->mutex);
+			return -ENOLCK;
+		}
 		__techpoint_start_stream(techpoint);
-	else
+	} else {
 		__techpoint_stop_stream(techpoint);
+	}
 
 	techpoint->streaming = on;
 
@@ -1384,6 +1431,111 @@ static void techpoint_sysfs_cleanup(struct techpoint *techpoint)
 	device_unregister(dev);
 }
 
+/*
+ * 给上层暴露"这一路到底有没有模拟信号"，避免用户态为了判断信号去
+ * open/close CSI 通道（空载通道反复开关会把 rkcif 拖死）。
+ *
+ * TP9950 的 0x03 只有在按候选制式配置后才有意义，而空载芯片会自由跑在
+ * 1080P、并且采样值会抖动，所以这里只负责"把三个候选（PAL / 720P25 /
+ * 1080P25）各采 4 次原始值吐出来"，有/无信号的具体判据放在用户态脚本，
+ * 这样调阈值不用反复换内核。
+ *
+ * 输出（未推流时，单行）：
+ *   sd=0e,0e,0e,0e,2e p720=0f,0f,0a,0f,0b p1080=0a,0a,0a,0a,0b
+ *   每段是 4 次 0x03 采样值 + 1 次 0x01(INPUT_STATUS)
+ * 推流中：stream=1 size=960x576 sd=1
+ */
+static ssize_t signal_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct techpoint *techpoint;
+	struct tp9950_probe_sample psd, p720, p1080;
+	int w = 0, h = 0, ret;
+	u8 st = 0, fmt = 0;
+
+	if (!sd)
+		return sysfs_emit(buf, "err nosubdev\n");
+
+	techpoint = to_techpoint(sd);
+	if (!techpoint)
+		return sysfs_emit(buf, "err notechpoint\n");
+
+	if (techpoint->chip_id != CHIP_TP9950)
+		return sysfs_emit(buf, "stream=1 size=0x0 sd=1\n");
+
+	mutex_lock(&techpoint->mutex);
+	if (techpoint->streaming) {
+		if (techpoint->cur_video_mode) {
+			w = techpoint->cur_video_mode->width;
+			h = techpoint->cur_video_mode->height;
+		}
+		mutex_unlock(&techpoint->mutex);
+		techpoint_get_input_status_raw(techpoint, &st, &fmt);
+		return sysfs_emit(buf,
+				  "stream=1 size=%dx%d st=%02x fmt=%02x\n",
+				  w, h, st, fmt);
+	}
+
+	memset(&psd, 0, sizeof(psd));
+	memset(&p720, 0, sizeof(p720));
+	memset(&p1080, 0, sizeof(p1080));
+
+	ret = techpoint_probe_candidates(techpoint, &psd, &p720, &p1080);
+	mutex_unlock(&techpoint->mutex);
+
+	if (ret < 0)
+		return sysfs_emit(buf, "err i2c %d\n", ret);
+
+	return sysfs_emit(buf,
+			  "sd=%02x,%02x,%02x,%02x,%02x "
+			  "p720=%02x,%02x,%02x,%02x,%02x "
+			  "p1080=%02x,%02x,%02x,%02x,%02x\n",
+			  psd.fmt[0], psd.fmt[1], psd.fmt[2], psd.fmt[3], psd.st,
+			  p720.fmt[0], p720.fmt[1], p720.fmt[2], p720.fmt[3], p720.st,
+			  p1080.fmt[0], p1080.fmt[1], p1080.fmt[2], p1080.fmt[3],
+			  p1080.st);
+}
+static DEVICE_ATTR_RO(signal);
+
+/*
+ * 轻量输入状态：只读 0x01(INPUT_STATUS) + 0x03(CVSTD) 两个寄存器，
+ * 不改芯片配置、不重放候选制式，用户态可以每秒轮询做"实时有源侦测"。
+ * 输出：st=xx fmt=xx        (fmt & 0x7：6=SD 5=720P25 3=1080P25 其它=无源/未知)
+ */
+static ssize_t signal_fast_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct techpoint *techpoint;
+	u8 st = 0, fmt = 0;
+
+	if (!sd)
+		return sysfs_emit(buf, "err nosubdev\n");
+
+	techpoint = to_techpoint(sd);
+	if (!techpoint)
+		return sysfs_emit(buf, "err notechpoint\n");
+
+	if (techpoint->chip_id != CHIP_TP9950)
+		return sysfs_emit(buf, "st=0x00 fmt=0x01\n");
+
+	/*
+	 * 冷启动时芯片没被编程过，0x03 恒为 0x0f(OTHER)，加了源也读不出来。
+	 * 所以首次轻量读取前先按 PAL 默认配置一次（只写寄存器、不动 CSI），
+	 * 之后再靠 0x03 的实时变化判断有没有源进来。
+	 */
+	if (!techpoint->streaming)
+		techpoint_fast_boot(techpoint);
+
+	techpoint_get_input_status_raw(techpoint, &st, &fmt);
+
+	return sysfs_emit(buf, "st=%02x fmt=%02x\n", st, fmt);
+}
+static DEVICE_ATTR_RO(signal_fast);
+
 static int techpoint_probe(struct i2c_client *client,
 			   const struct i2c_device_id *id)
 {
@@ -1467,6 +1619,10 @@ static int techpoint_probe(struct i2c_client *client,
 	}
 
 	techpoint_sysfs_init(client, techpoint);
+	if (device_create_file(dev, &dev_attr_signal))
+		dev_warn(dev, "create signal attr failed\n");
+	if (device_create_file(dev, &dev_attr_signal_fast))
+		dev_warn(dev, "create signal_fast attr failed\n");
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_idle(dev);
@@ -1493,6 +1649,8 @@ static void techpoint_remove(struct i2c_client *client)
 	struct techpoint *techpoint = to_techpoint(sd);
 
 	techpoint_sysfs_cleanup(techpoint);
+	device_remove_file(&client->dev, &dev_attr_signal);
+	device_remove_file(&client->dev, &dev_attr_signal_fast);
 	v4l2_async_unregister_subdev(sd);
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);

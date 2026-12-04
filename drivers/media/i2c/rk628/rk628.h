@@ -321,6 +321,7 @@ struct rk628 {
 	void *txphy;
 	u8 dphy_lane_en;
 	bool dual_mipi;
+	bool single_csitx;
 	struct mipi_timing mipi_timing[2];
 	struct mutex rst_lock;
 	int tx_mode;
@@ -331,6 +332,12 @@ struct rk628 {
 	bool is_suspend;
 	int rx_mode;
 };
+
+/* second CSITX block may be absent/unclocked on some parts */
+static inline bool rk628_csi1_en(struct rk628 *rk628)
+{
+	return rk628->version >= RK628F_VERSION && !rk628->single_csitx;
+}
 
 #define rk628_dbg(rk628, format, ...)	\
 do {			\

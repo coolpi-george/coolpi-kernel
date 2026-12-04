@@ -107,15 +107,11 @@
 		status = "okay";
 	};
 
+	/* GPIO3_PB7 is SPI1_MOSI (GS2971 SDIN) on VMSV3; the heartbeat LED
+	 * must not claim this pin or SPI1 stops working. */
 	leds: leds {
-		status = "okay";
+		status = "disabled";
 		compatible = "gpio-leds";
-
-		led_act: led_act {
-            label = "led-act";
-			gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_HIGH>;
-			linux,default-trigger = "heartbeat";
-		};
 	};
 
 	vcc12v_dcin: vcc12v-dcin {
@@ -492,26 +488,7 @@
 	};
 };
 
-&i2c2 {
-	status = "okay";
 
-	vdd_npu_s0: vdd_npu_mem_s0: rk8602@42 {
-		compatible = "rockchip,rk8602";
-		reg = <0x42>;
-		vin-supply = <&vcc5v0_sys>;
-		regulator-compatible = "rk860x-reg";
-		regulator-name = "vdd_npu_s0";
-		regulator-min-microvolt = <550000>;
-		regulator-max-microvolt = <950000>;
-		regulator-ramp-delay = <2300>;
-		rockchip,suspend-voltage-selector = <1>;
-		regulator-boot-on;
-		regulator-always-on;
-		regulator-state-mem {
-			regulator-off-in-suspend;
-		};
-	};
-};
 
 &mdio0 {
 	rgmii_phy: phy@1 {
@@ -574,7 +551,7 @@
         status = "okay";
         compatible = "semtech,gs2971";
         reg = <0>;
-        spi-max-frequency = <1000000>;
+        spi-max-frequency = <10000000>;
 
         reset-gpios = <&gpio4 RK_PB7 GPIO_ACTIVE_LOW>;
         clocks = <&ext_cam_clk>;
@@ -584,9 +561,9 @@
     };
     spi_gs2971@1 {
         status = "okay";
-        compatible = "rockchip,spidev";
+        compatible = "semtech,gs2971";
         reg = <1>;
-        spi-max-frequency = <1000000>;
+        spi-max-frequency = <10000000>;
 		
 		reset-gpios = <&gpio4 RK_PB6 GPIO_ACTIVE_LOW>;
         clocks = <&ext_cam_clk>;
@@ -606,7 +583,7 @@
         status = "okay";
         compatible = "semtech,gs2971";
         reg = <0>;
-        spi-max-frequency = <1000000>;
+        spi-max-frequency = <10000000>;
 
         reset-gpios = <&gpio1 RK_PD2 GPIO_ACTIVE_LOW>;
         clocks = <&ext_cam_clk>;
@@ -616,9 +593,9 @@
     };
     spi_gs2971@1 {
         status = "okay";
-        compatible = "rockchip,spidev";
+        compatible = "semtech,gs2971";
         reg = <1>;
-        spi-max-frequency = <1000000>;
+        spi-max-frequency = <10000000>;
 		
 		reset-gpios = <&gpio1 RK_PC6 GPIO_ACTIVE_LOW>;
         clocks = <&ext_cam_clk>;
@@ -945,16 +922,31 @@
 	};
 };
 
-&i2c2 {
-	clock-frequency = <400000>;
-	pinctrl-names = "default";
-	pinctrl-0 = <&i2c2m4_xfer>;
-	status = "okay";
+&{/} {
+	/*
+	 * i2c2m4 (SCL GPIO1_A1 / SDA GPIO1_A0) is freed from the hardware
+	 * i2c2 controller and driven as a bit-banged bus for rk628_csi3:
+	 * the RK628 stretches SCL far longer than the RK3588 controller
+	 * tolerates, which shows up as -110 timeouts on every write. A
+	 * GPIO bus honours the stretch because it samples SCL directly.
+	 * The NPU regulator rk8602@42 stays on the hardware i2c2 controller,
+	 * which falls back to its SoC default pin group (i2c2m0).
+	 */
+	i2c2_gpio: i2c2-gpio {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio1 RK_PA0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio1 RK_PA1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <8>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c2_gpio_pins>;
+		status = "okay";
+
 
 	rk628_csi3: rk628_csi3@50 {
 		reg = <0x50>;
 		compatible = "rockchip,rk628-bt1120-csi";
-		status = "okay";
 		power-domains = <&power RK3588_PD_VI>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&rk628_pin3>;
@@ -975,7 +967,34 @@
 			};
 		};
 	};
+	};
 };
+
+
+
+
+&i2c2 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	vdd_npu_s0: vdd_npu_mem_s0: rk8602@42 {
+		compatible = "rockchip,rk8602";
+		reg = <0x42>;
+		vin-supply = <&vcc5v0_sys>;
+		regulator-compatible = "rk860x-reg";
+		regulator-name = "vdd_npu_s0";
+		regulator-min-microvolt = <550000>;
+		regulator-max-microvolt = <950000>;
+		regulator-ramp-delay = <2300>;
+		rockchip,suspend-voltage-selector = <1>;
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-state-mem {
+			regulator-off-in-suspend;
+		};
+	};
+};
+
 
 &csi2_dcphy1 {
 	status = "okay";
@@ -1063,6 +1082,14 @@
 		};
 	};
 	
+	i2c2-gpio {
+		i2c2_gpio_pins: i2c2-gpio-pins {
+			rockchip,pins =
+				<1 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
 	rk628 {
 		rk628_pwren: rk628-pwren {
 			rockchip,pins = <4 RK_PC1 RK_FUNC_GPIO &pcfg_pull_up>;
@@ -1070,6 +1097,10 @@
 	};
 	
 	gs2971 {
+		vmsv3_spi0_cs1_gpio: spi0-cs1-gpio {
+			rockchip,pins = <1 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+
 		gs2971_reset1: gs2971-reset1 {
 			rockchip,pins = <4 RK_PB7 RK_FUNC_GPIO &pcfg_pull_up>;
 		};

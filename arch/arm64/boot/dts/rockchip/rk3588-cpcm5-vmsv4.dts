@@ -903,37 +903,58 @@
 	};
 };
 
-&i2c2 {
-	clock-frequency = <400000>;
-	pinctrl-names = "default";
-	pinctrl-0 = <&i2c2m4_xfer>;
-	status = "okay";
-
-	rk628_csi3: rk628_csi3@50 {
-		reg = <0x50>;
-		compatible = "rockchip,rk628-csi-v4l2";
-		status = "okay";
-		power-domains = <&power RK3588_PD_VI>;
+/*
+ * i2c2m4 (SCL GPIO1_A1 / SDA GPIO1_A0) is freed from the hardware i2c2
+ * controller and driven as a bit-banged bus used by rk628_csi3 only:
+ * the RK628 stretches SCL far longer than the RK3588 controller
+ * tolerates, which shows up as -110 timeouts on every write. A GPIO
+ * bus honours the stretch because it samples SCL directly.
+ * The NPU regulator rk8602@42 stays on the hardware i2c2 controller,
+ * which falls back to its SoC default pin group (i2c2m0).
+ */
+&{/} {
+	i2c2_gpio: i2c2-gpio {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio1 RK_PA0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio1 RK_PA1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <8>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&rk628_pin3>;
-		interrupt-parent = <&gpio4>;
-		interrupts = <RK_PA6 IRQ_TYPE_LEVEL_HIGH>;//GPIO4_B1
-		reset-gpios = <&gpio4 RK_PC0 GPIO_ACTIVE_LOW>;
-		plugin-det-gpios = <&gpio4 RK_PB1 GPIO_ACTIVE_LOW>;		
-		continues-clk = <1>;
+		pinctrl-0 = <&i2c2_gpio_pins>;
+		status = "okay";
 
-		rockchip,camera-module-index = <0>;
-		rockchip,camera-module-facing = "back";
-		rockchip,camera-module-name = "HDMI-MIPI1";
-		rockchip,camera-module-lens-name = "RK628-CSI";
+		rk628_csi3: rk628_csi3@50 {
+			reg = <0x50>;
+			compatible = "rockchip,rk628-csi-v4l2";
+			status = "okay";
+			power-domains = <&power RK3588_PD_VI>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&rk628_pin3>;
+			interrupt-parent = <&gpio4>;
+			interrupts = <RK_PA6 IRQ_TYPE_LEVEL_HIGH>;//GPIO4_B1
+			reset-gpios = <&gpio4 RK_PC0 GPIO_ACTIVE_LOW>;
+			plugin-det-gpios = <&gpio4 RK_PB1 GPIO_ACTIVE_LOW>;		
+			continues-clk = <1>;
 
-		port {
-			hdmiin_out4: endpoint {
-				remote-endpoint = <&hdmi_mipi1_in>;
-				data-lanes = <1 2 3 4>;
+			rockchip,camera-module-index = <0>;
+			rockchip,camera-module-facing = "back";
+			rockchip,camera-module-name = "HDMI-MIPI1";
+			rockchip,camera-module-lens-name = "RK628-CSI";
+
+			port {
+				hdmiin_out4: endpoint {
+					remote-endpoint = <&hdmi_mipi1_in>;
+					data-lanes = <1 2 3 4>;
+				};
 			};
 		};
 	};
+};
+
+/* rk8602@42 (NPU regulator) stays on the hardware i2c2 controller */
+&i2c2 {
+	clock-frequency = <400000>;
 };
 
 &csi2_dcphy1 {
@@ -1022,6 +1043,14 @@
 		};
 	};
 	
+	i2c2-gpio {
+		i2c2_gpio_pins: i2c2-gpio-pins {
+			rockchip,pins =
+				<1 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
 	rk628 {
 		rk628_pwren: rk628-pwren {
 			rockchip,pins = <4 RK_PC1 RK_FUNC_GPIO &pcfg_pull_up>;

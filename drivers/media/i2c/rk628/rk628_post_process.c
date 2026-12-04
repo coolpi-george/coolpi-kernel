@@ -1627,8 +1627,17 @@ static void rk628_post_process_csc(struct rk628 *rk628, bool is_output_full_rang
 		enum color_space_type input_color_space;
 		bool is_input_full_range;
 
-		in_color_range = rk628_hdmirx_get_range(rk628);
-		in_color_space = rk628->rx_mode ? HDMIRX_XVYCC601 : rk628_hdmirx_get_color_space(rk628);
+		if (rk628->rx_mode == BT1120_MODE) {
+			/* BT1120/SDI input: the HDMI RX block is not powered in this
+			 * mode, touching its AVI packet registers stalls the chip's
+			 * internal register bus (SCL held low, every later access NAKs).
+			 * 3G-SDI 1080p60 is YUV422 Rec.709 limited range. */
+			in_color_range = HDMIRX_LIMIT_RANGE;
+			in_color_space = HDMIRX_XVYCC709;
+		} else {
+			in_color_range = rk628_hdmirx_get_range(rk628);
+			in_color_space = rk628_hdmirx_get_color_space(rk628);
+		}
 		input_color_space = rk628_csc_color_space_convert(in_color_space, in_fmt);
 		is_input_full_range = (in_color_range == HDMIRX_LIMIT_RANGE) ? false : true;
 		output_color_space = rk628_get_output_color_space(rk628, input_color_space);

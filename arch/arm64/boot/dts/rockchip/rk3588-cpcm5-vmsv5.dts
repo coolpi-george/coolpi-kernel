@@ -193,19 +193,6 @@
 		#clock-cells = <0>;
 	};
 	
-	i2c_gpio: i2c@100 {
-		compatible = "i2c-gpio";
-		sda-gpios = <&gpio1 RK_PA0 GPIO_ACTIVE_HIGH>;  // SDA
-		scl-gpios = <&gpio1 RK_PA1 GPIO_ACTIVE_HIGH>;  // SCL
-		i2c-gpio,delay-us = <2>;    // ~100KHz；<5> 约50K，<1> 200K
-		i2c-gpio,timeout-ms = <100>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&i2c_gpio_pins>;
-		status = "okay";
-	};
-	
 };
 
 &cpu_l0 {
@@ -577,9 +564,11 @@
 	};
 };
 
-&i2c_gpio {
-		compatible = "i2c-gpio";
-		status = "okay";
+&i2c7 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c7m2_xfer>;
+	status = "okay";
 	
 	tp99501: tp99501@45 {
         status = "okay";
@@ -1116,13 +1105,6 @@
 		tp9950_reset5: tp9950-reset5 {
 			rockchip,pins = <4 RK_PB7 RK_FUNC_GPIO &pcfg_pull_up>;
 
-		};
-	};
-	
-	i2c_io {
-		i2c_gpio_pins: i2c-gpio-pins{
-			rockchip,pins = <1 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
-			<1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>;
 		};
 	};
 };

@@ -127,6 +127,12 @@ struct techpoint {
 	struct techpoint_video_modes *video_modes;
 	struct techpoint_video_modes *cur_video_mode;
 	u32 video_modes_num;
+	/* TP9950：set_fmt 阶段扫描到有效制式后置 true，s_stream 据此放行 */
+	bool std_locked;
+	/* TP9950：SD(PAL/NTSC) 制式探针结果，给 sysfs signal 用 */
+	bool sd_signal;
+	/* TP9950：signal_fast 首次读取时是否已把芯片置为 PAL 默认配置 */
+	bool fast_booted;
 	enum techpoint_input_type input_type;
 
 	u32 module_index;

@@ -12,10 +12,10 @@
 
 #define DEBUG
 
-#define TP9950_DEF_1080P 0
+#define TP9950_DEF_1080P 1
 #define TP9950_DEF_720P 1
-#define TP9950_DEF_PAL 0
-#define TP9950_DEF_NTSC 0
+#define TP9950_DEF_PAL 1
+#define TP9950_DEF_NTSC 1
 
 #define STD_TVI 0
 #define STD_HDA 1
@@ -50,6 +50,7 @@ int tp9950_get_all_input_status(struct i2c_client *client, u8 *detect_status);
 int tp9950_set_channel_reso(struct i2c_client *client, int ch,
 			    enum techpoint_support_reso reso);
 int tp9950_get_channel_reso(struct i2c_client *client, int ch);
+int tp9950_cvstd_to_reso(struct i2c_client *client, u8 detect_fmt);
 int tp9950_set_quick_stream(struct i2c_client *client, u32 stream);
 
 #endif // _TECHPOINT_TP9950_H
