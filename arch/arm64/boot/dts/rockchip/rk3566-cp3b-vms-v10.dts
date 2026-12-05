@@ -139,7 +139,7 @@
 		enable-active-high;
 		gpio = <&gpio4 RK_PC4 GPIO_ACTIVE_HIGH>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&vcc5v0_otg_en &ms_pwr &ms_rst>;
+		pinctrl-0 = <&vcc5v0_otg_en &ms_pwr &ms_rst &my_gpio_pull_up>;
 		regulator-name = "vcc5v0_otg";
 		regulator-always-on;
 	};
@@ -979,6 +979,7 @@
 		};
 	};
 	
+	my_gpio_det {
 	my_gpio_pull_up: my-gpio-pull-up {
         rockchip,pins =
             <0 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,    // HDMI0
@@ -1006,6 +1007,7 @@
             <3 RK_PD6 RK_FUNC_GPIO &pcfg_pull_up>,    // AHD3
             <3 RK_PD7 RK_FUNC_GPIO &pcfg_pull_up>;    // AHD4
     };
+	};
 	
 };
 
