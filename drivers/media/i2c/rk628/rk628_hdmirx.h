@@ -451,6 +451,7 @@
 
 #define POLL_INTERVAL_MS		1000
 #define RXPHY_CFG_MAX_TIMES		5
+#define RXPHY_CFG_MAX_TIMES_DYNAMIC_EQ	20
 #define CSITX_ERR_RETRY_TIMES		3
 
 #define USE_4_LANES			4
@@ -536,6 +537,7 @@ u8 rk628_hdmirx_get_color_space(struct rk628 *rk628);
 int rk628_hdmirx_get_hdcp_enc_status(struct rk628 *rk628);
 void rk628_hdmirx_controller_reset(struct rk628 *rk628);
 bool rk628_hdmirx_scdc_ced_err(struct rk628 *rk628);
+void rk628_hdmirx_set_preset_eq(struct rk628 *rk628);
 bool rk628_hdmirx_is_signal_change_ists(struct rk628 *rk628, u32 md_ints, u32 pdec_ints);
 
 void rk628_hdmirx_cec_irq(struct rk628 *rk628, struct rk628_hdmirx_cec *cec);

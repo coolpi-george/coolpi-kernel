@@ -562,6 +562,7 @@
 		reset-gpios = <&gpio4 RK_PA0 GPIO_ACTIVE_LOW>;
 		plugin-det-gpios = <&gpio4 RK_PB2 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";
@@ -671,6 +672,7 @@
 		reset-gpios = <&gpio4 RK_PA6 GPIO_ACTIVE_LOW>;
 		plugin-det-gpios = <&gpio4 RK_PB4 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";

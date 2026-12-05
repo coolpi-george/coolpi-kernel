@@ -568,13 +568,13 @@
     status = "okay";
     max-freq = <10000000>;
     pinctrl-names = "default";
-    pinctrl-0 = <&spi1m1_cs0 &spi1m1_cs1 &spi1m1_pins>;
+    pinctrl-0 = <&spi1m1_cs0 &spi1m1_pins>;
 
     spi_gs2971@0 {
         status = "okay";
         compatible = "semtech,gs2971";
         reg = <0>;
-        spi-max-frequency = <1000000>;
+        spi-max-frequency = <10000000>;
 
         reset-gpios = <&gpio4 RK_PB7 GPIO_ACTIVE_LOW>;
         clocks = <&ext_cam_clk>;
@@ -601,6 +601,7 @@
 		interrupts = <RK_PB5 IRQ_TYPE_LEVEL_HIGH>;//GPIO4_B5
 		reset-gpios = <&gpio4 RK_PA0 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";
@@ -709,6 +710,7 @@
 		reset-gpios = <&gpio4 RK_PA3 GPIO_ACTIVE_LOW>;
 		plugin-det-gpios = <&gpio4 RK_PB0 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";
@@ -817,6 +819,7 @@
 		reset-gpios = <&gpio4 RK_PA4 GPIO_ACTIVE_LOW>;
 		plugin-det-gpios = <&gpio4 RK_PB2 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";
@@ -936,6 +939,7 @@
 			reset-gpios = <&gpio4 RK_PC0 GPIO_ACTIVE_LOW>;
 			plugin-det-gpios = <&gpio4 RK_PB1 GPIO_ACTIVE_LOW>;		
 			continues-clk = <1>;
+		dynamic-eq;
 
 			rockchip,camera-module-index = <0>;
 			rockchip,camera-module-facing = "back";

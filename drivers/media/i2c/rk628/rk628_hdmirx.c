@@ -1069,6 +1069,93 @@ static __maybe_unused u32 hdmirxphy_read(struct rk628 *rk628, u32 offset)
 	return val;
 }
 
+static const u32 pre_eq_1_4[] = {0x02, 0x0c, 0x1f};
+static const u32 pre_eq_2_0[] = {0x21, 0x2d, 0x36, 0x39, 0x3a, 0x3f};
+
+static bool rk628_hdmirx_is_hdmi2(struct rk628 *rk628)
+{
+	u32 val;
+
+	rk628_i2c_read(rk628, HDMI_RX_SCDC_REGS0, &val);
+	return (val & SCDC_TMDSBITCLKRATIO) ? true : false;
+}
+
+static u32 rk628_hdmirx_select_eq(struct rk628 *rk628, int channel,
+				  const u32 *pre_eq, int pre_eq_size)
+{
+	int i;
+	u32 eq, calc_eq = 0;
+
+	if (channel > 2)
+		return 0;
+
+	eq = (hdmirxphy_read(rk628, channel * 0x20 + 0x34) & 0x3f0) >> 4;
+	for (i = pre_eq_size - 1; i >= 0; i--) {
+		if (eq >= pre_eq[i]) {
+			if (i == pre_eq_size - 1)
+				calc_eq = pre_eq[0];
+			else
+				calc_eq = pre_eq[i + 1];
+			break;
+		}
+	}
+
+	return calc_eq;
+}
+
+static u32 rk628_hdmirx_calc_eq(struct rk628 *rk628, int channel)
+{
+	if (rk628_hdmirx_is_hdmi2(rk628))
+		return rk628_hdmirx_select_eq(rk628, channel, pre_eq_2_0,
+					      ARRAY_SIZE(pre_eq_2_0));
+
+	return rk628_hdmirx_select_eq(rk628, channel, pre_eq_1_4,
+				      ARRAY_SIZE(pre_eq_1_4));
+}
+
+static bool rk628_hdmirx_try_preset_eq(struct rk628 *rk628)
+{
+	u32 status, eq = 0, pre_eq[3];
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		u32 v = rk628_hdmirx_calc_eq(rk628, i);
+
+		if (v > eq)
+			eq = v;
+	}
+	for (i = 0; i < 3; i++)
+		pre_eq[i] = eq;
+
+	rk628_dbg(rk628, "%s: try pre EQ %#x\n", __func__, eq);
+
+	rk628_hdmirx_verisyno_phy_power_on(rk628);
+	for (i = 0; i < 3; i++)
+		hdmirxphy_write(rk628, i * 0x20 + 0x3e, 0x400 | (pre_eq[i] << 4));
+	rk628_i2c_write(rk628, GRF_SW_HDMIRXPHY_CRTL, 0x14);
+	msleep(200);
+
+	rk628_i2c_read(rk628, HDMI_RX_SCDC_REGS1, &status);
+	rk628_dbg(rk628, "%s: status %#x\n", __func__, status & 0xfff);
+
+	return (status & 0xfff) < 0xd00;
+}
+
+void rk628_hdmirx_set_preset_eq(struct rk628 *rk628)
+{
+	int i, cnt;
+	bool hdmi2 = rk628_hdmirx_is_hdmi2(rk628);
+
+	if (rk628->force_eq)
+		return;
+
+	cnt = hdmi2 ? ARRAY_SIZE(pre_eq_2_0) + 1 : ARRAY_SIZE(pre_eq_1_4) + 1;
+	for (i = 0; i < cnt; i++)
+		if (!rk628_hdmirx_try_preset_eq(rk628))
+			break;
+}
+EXPORT_SYMBOL(rk628_hdmirx_set_preset_eq);
+
 static void rk628_hdmirxphy_enable(struct rk628 *rk628, bool is_hdmi2, bool scramble_en)
 {
 	hdmirxphy_write(rk628, 0x02, 0x1860);
@@ -1859,6 +1946,8 @@ bool rk628_hdmirx_scdc_ced_err(struct rk628 *rk628)
 		return false;
 
 	dev_info(rk628->dev, "%s: Character Error(0x%x  0x%x)!\n", __func__, val, val1);
+	if (rk628->dynamic_eq)
+		rk628->force_eq = true;
 	return true;
 }
 EXPORT_SYMBOL(rk628_hdmirx_scdc_ced_err);

@@ -322,6 +322,9 @@ struct rk628 {
 	u8 dphy_lane_en;
 	bool dual_mipi;
 	bool single_csitx;
+	bool dynamic_eq;
+	bool force_eq;
+	u8 feq[3];
 	struct mipi_timing mipi_timing[2];
 	struct mutex rst_lock;
 	int tx_mode;

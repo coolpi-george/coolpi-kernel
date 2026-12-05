@@ -196,7 +196,7 @@
 &dmc {
 	auto-freq-en = <0>;
 	/delete-property/ system-status-level;
-	status = "okay";
+	status = "disabled";
 };
 
 &sdhci {
@@ -564,6 +564,7 @@
 		reset-gpios = <&gpio4 RK_PC0 GPIO_ACTIVE_LOW>;
 		plugin-det-gpios = <&gpio4 RK_PB2 GPIO_ACTIVE_LOW>;
 		continues-clk = <1>;
+		dynamic-eq;
 
 		rockchip,camera-module-index = <0>;
 		rockchip,camera-module-facing = "back";

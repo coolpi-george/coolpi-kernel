@@ -447,19 +447,22 @@ static int rk628_csi_get_detected_timings(struct v4l2_subdev *sd,
 {
 	struct rk628_csi *csi = to_csi(sd);
 	struct v4l2_bt_timings *bt = &timings->bt;
+	bool dual;
 	int ret;
 
 	ret = rk628_hdmirx_get_timings(csi->rk628, timings);
 	if (ret)
 		return ret;
 
-	if ((bt->pixelclock > 300000000 && csi->rk628->version >= RK628F_VERSION) ||
-		(bt->width > 2048 && csi->plat_data->tx_mode == DSI_MODE)) {
-		v4l2_info(sd, "rk628f detect pixclk more than 300M, use dual mipi mode\n");
-		csi->rk628->dual_mipi = true;
-	} else {
-		v4l2_info(sd, "pixclk less than 300M, use single mipi mode\n");
-		csi->rk628->dual_mipi = false;
+	dual = (bt->pixelclock > 300000000 &&
+		csi->rk628->version >= RK628F_VERSION) ||
+	       (bt->width > 2048 && csi->plat_data->tx_mode == DSI_MODE);
+	if (dual != csi->rk628->dual_mipi) {
+		if (dual)
+			v4l2_info(sd, "rk628f detect pixclk more than 300M, use dual mipi mode\n");
+		else
+			v4l2_info(sd, "pixclk less than 300M, use single mipi mode\n");
+		csi->rk628->dual_mipi = dual;
 	}
 
 	v4l2_dbg(1, debug, sd, "hfp:%d, hs:%d, hbp:%d, vfp:%d, vs:%d, vbp:%d, interlace:%d\n",
@@ -1271,12 +1274,19 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 	u32 width, height, frame_width, frame_height, status;
 	struct rk628_csi *csi = to_csi(sd);
 	int ret = 0;
+	int retry_cnt;
+	bool force_eq = false;
 
-	for (i = 0; i < RXPHY_CFG_MAX_TIMES; i++) {
-		if (csi->rk628->version < RK628F_VERSION)
+	retry_cnt = csi->rk628->dynamic_eq ?
+		    RXPHY_CFG_MAX_TIMES_DYNAMIC_EQ : RXPHY_CFG_MAX_TIMES;
+	for (i = 0; i < retry_cnt; i++) {
+		if (csi->rk628->version < RK628F_VERSION) {
 			ret = rk628_hdmirx_inno_phy_power_on(sd);
-		else
+		} else {
 			rk628_hdmirx_verisyno_phy_power_on(csi->rk628);
+			if (csi->rk628->dynamic_eq && (i > 3 || force_eq))
+				rk628_hdmirx_set_preset_eq(csi->rk628);
+		}
 		if (ret < 0) {
 			msleep(50);
 			continue;
@@ -1308,9 +1318,13 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 				return -1;
 			}
 
+			if (csi->rk628->dynamic_eq &&
+			    rk628_hdmirx_scdc_ced_err(csi->rk628))
+				force_eq = true;
+
 			if (cnt >= 15)
 				break;
-		} while (((status & 0xfff) < 0xf00) ||
+		} while (((status & 0xfff) < 0xf00) || force_eq ||
 				(!rk628_rcv_supported_res(sd, width, height)));
 
 		if (((status & 0xfff) < 0xf00) ||
@@ -1325,7 +1339,7 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 		}
 	}
 
-	if (i == RXPHY_CFG_MAX_TIMES)
+	if (i == retry_cnt)
 		return -1;
 
 	return 0;
@@ -3130,6 +3144,11 @@ static int rk628_csi_probe_of(struct rk628_csi *csi)
 
 	if (of_property_read_bool(dev->of_node, "continues-clk"))
 		continues_clk = true;
+
+	if (of_property_read_bool(dev->of_node, "dynamic-eq")) {
+		csi->rk628->dynamic_eq = true;
+		dev_info(dev, "hdmi rx dynamic eq enabled\n");
+	}
 
 	ep = of_graph_get_next_endpoint(dev->of_node, NULL);
 	if (!ep) {
