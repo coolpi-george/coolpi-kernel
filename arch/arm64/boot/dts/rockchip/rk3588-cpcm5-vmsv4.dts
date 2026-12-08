@@ -108,7 +108,7 @@
 	};
 
 	leds: leds {
-		status = "okay";
+		status = "disabled";
 		compatible = "gpio-leds";
 
 		led_act: led_act {

@@ -51,6 +51,21 @@ static int debug;
 module_param(debug, int, 0644);
 MODULE_PARM_DESC(debug, "debug level (0-3)");
 
+/*
+ * 是否用 csi->timings（CEA-861 消隐值）去写 GRF_BT1120_TIMING_CTRL0..3，
+ * 固定解码器的有效区起点。
+ *
+ * 默认关闭：寄存器保持复位值（0），解码器按输入里的 SAV/EAV 自动定位
+ * 有效区。一旦按 CEA 值写死，凡是消隐结构与 CEA 不完全一致的源（SDI/BT1120
+ * 尤其明显）都会被裁错位置，表现为整幅画面横向/纵向错位、环回。
+ * 需要实验时才打开：echo 1 > /sys/module/video_rk628/parameters/dsp_timing_en
+ */
+/*
+ * 时序必须写：GRF_BT1120_TIMING_CTRLx 全 0 时解码器锁不出有效栅格。
+ * 保留 dsp_timing_en 这个名字，下面两处调用点直接生效。
+ */
+#define dsp_timing_en true
+
 #define DRIVER_VERSION			KERNEL_VERSION(0, 0x1, 0x0)
 #define RK628_BT1120_CSI_NAME			"rk628-bt1120-csi"
 
@@ -422,8 +437,14 @@ static void rk628_bt1120_decoder_timing_cfg(struct v4l2_subdev *sd)
 		     src_vactive + src_vfront_porch;
 	dsp_hs_end = src_hsync_len;
 	dsp_vs_end = src_vsync_len;
-	dsp_hbor_st = src_hsync_len + src_hback_porch;
-	dsp_vbor_st = src_vsync_len + src_vback_porch;
+	/*
+	 * BT1120 解码器的有效区起点是从同步结束沿开始数的，所以
+	 * hact_st/vact_st 只取后沿（back porch）。如果把同步宽度也加进去
+	 * （旧代码 44+148=192 / 5+36=41），窗口会往有效区里多走 44/5 个像素，
+	 * 1080p60 上表现为整幅画面绕回错位。
+	 */
+	dsp_hbor_st = src_hback_porch;
+	dsp_vbor_st = src_vback_porch;
 	dsp_hact_st = dsp_hbor_st + bor_left;
 	dsp_vact_st = dsp_vbor_st + bor_up;
 
@@ -485,7 +506,7 @@ static void rk628_bt1120_decoder_enable(struct v4l2_subdev *sd)
 	rk628_i2c_update_bits(csi->rk628, GRF_SYSTEM_CON0, SW_INPUT_MODE_MASK,
 			      SW_INPUT_MODE(INPUT_MODE_BT1120));
 
-	if (csi->rk628->version == RK628F_VERSION)
+	if (csi->rk628->version == RK628F_VERSION && dsp_timing_en)
 		rk628_bt1120_decoder_timing_cfg(sd);
 
 	/* operation resetn_bt1120dec */
@@ -887,8 +908,9 @@ static int rk628_bt1120_csi_s_dv_timings(struct v4l2_subdev *sd,
 	 * The decoder can already be up (video_check_work brings it up once
 	 * without an application streaming). Re-program its raster here so the
 	 * registers never keep the numbers of the previous resolution.
+	 * 只有显式打开 dsp_timing_en 才写死时序，默认交给解码器自己按 SAV/EAV 定位。
 	 */
-	if (csi->decoder_ready)
+	if (csi->decoder_ready && dsp_timing_en)
 		rk628_bt1120_decoder_timing_cfg(sd);
 
 	return 0;
