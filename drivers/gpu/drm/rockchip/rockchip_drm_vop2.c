@@ -3949,6 +3949,19 @@ static int vop2_crtc_legacy_gamma_set(struct drm_crtc *crtc, u16 *red,
 	for (i = 0; i < size; i++)
 		rockchip_vop2_crtc_fb_gamma_set(crtc, red[i], green[i],
 						blue[i], i);
+
+	/*
+	 * The legacy gamma ioctl can be called before any CRTC is enabled
+	 * (for example by plymouthd during boot). In that case the VOP power
+	 * domain and clocks are off, so accessing VOP registers would trigger
+	 * an asynchronous SError. Keep the LUT in software and let
+	 * vop2_crtc_atomic_enable() restore it once this VP is active.
+	 */
+	if (!vop2->is_enabled || !(vop2->active_vp_mask & BIT(vp->id))) {
+		vp->gamma_lut_active = true;
+		return 0;
+	}
+
 	vop2_crtc_load_lut(crtc);
 	vop2_cfg_done(crtc);
 	/*
