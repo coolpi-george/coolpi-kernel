@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /**
- * Copyright (c) 2019-2022 Hailo Technologies Ltd. All rights reserved.
+ * Copyright (c) 2019-2025 Hailo Technologies Ltd. All rights reserved.
  **/
 
 #include "integrated_nnc_utils.h"
@@ -43,11 +43,19 @@ int hailo_ioremap_shmem(struct platform_device *pdev, int index, struct hailo_re
     void __iomem * remap_ptr;
 
     shmem = of_parse_phandle(pdev->dev.of_node, "shmem", index);
+    if (!shmem) {
+        hailo_dev_err(&pdev->dev, "Failed to find shmem node index: %d in device tree\n", index);
+        return -ENODEV;
+    }
+
     ret = of_address_to_resource(shmem, 0, &res);
     if (ret) {
         hailo_dev_err(&pdev->dev, "hailo_ioremap_shmem, failed to get memory (index: %d)\n", index);
+        of_node_put(shmem);
         return ret;
     }
+
+    // Decrement the refcount of the node
     of_node_put(shmem);
 
     remap_ptr = devm_ioremap(&pdev->dev, res.start, resource_size(&res));
@@ -60,33 +68,6 @@ int hailo_ioremap_shmem(struct platform_device *pdev, int index, struct hailo_re
     resource->size = resource_size(&res);
 
     return 0;
-}
-
-int direct_memory_transfer(struct platform_device *pdev, struct hailo_memory_transfer_params *params)
-{
-    int err = -EINVAL;
-    void __iomem *mem = ioremap(params->address, params->count);
-    if (NULL == mem) {
-        hailo_dev_err(&pdev->dev, "Failed ioremap %llu %zu\n", params->address, params->count);
-        return -ENOMEM;
-    }
-
-    switch (params->transfer_direction) {
-    case TRANSFER_READ:
-        memcpy_fromio(params->buffer, mem, params->count);
-        err = 0;
-        break;
-    case TRANSFER_WRITE:
-        memcpy_toio(mem, params->buffer, params->count);
-        err = 0;
-        break;
-    default:
-        hailo_dev_err(&pdev->dev, "Invalid transfer direction %d\n", (int)params->transfer_direction);
-        err = -EINVAL;
-    }
-
-    iounmap(mem);
-    return err;
 }
 
 int hailo_get_resource_physical_addr(struct platform_device *pdev, const char *name, u64 *address)
