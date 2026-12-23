@@ -1033,6 +1033,34 @@ static struct monitor_dev_profile vdec2_mdevp = {
 	.high_temp_adjust = rockchip_monitor_dev_high_temp_adjust,
 };
 
+static DEFINE_MUTEX(vdec2_gov_lock);
+static int vdec2_gov_ref;
+
+static int vdec2_devfreq_add_governor(void)
+{
+	int ret = 0;
+
+	mutex_lock(&vdec2_gov_lock);
+	if (!vdec2_gov_ref) {
+		ret = devfreq_add_governor(&devfreq_vdec2_ondemand);
+		if (ret)
+			goto out;
+	}
+	vdec2_gov_ref++;
+out:
+	mutex_unlock(&vdec2_gov_lock);
+
+	return ret;
+}
+
+static void vdec2_devfreq_del_governor(void)
+{
+	mutex_lock(&vdec2_gov_lock);
+	if (vdec2_gov_ref && !--vdec2_gov_ref)
+		devfreq_remove_governor(&devfreq_vdec2_ondemand);
+	mutex_unlock(&vdec2_gov_lock);
+}
+
 static int rkvdec2_devfreq_init(struct mpp_dev *mpp)
 {
 	struct rkvdec2_dev *dec = to_rkvdec2_dev(mpp);
@@ -1061,7 +1089,7 @@ static int rkvdec2_devfreq_init(struct mpp_dev *mpp)
 		return ret;
 	}
 
-	ret = devfreq_add_governor(&devfreq_vdec2_ondemand);
+	ret = vdec2_devfreq_add_governor();
 	if (ret) {
 		dev_err(mpp->dev, "failed to add vdec2_ondemand governor\n");
 		goto governor_err;
@@ -1093,7 +1121,7 @@ static int rkvdec2_devfreq_init(struct mpp_dev *mpp)
 	return 0;
 
 devfreq_err:
-	devfreq_remove_governor(&devfreq_vdec2_ondemand);
+	vdec2_devfreq_del_governor();
 governor_err:
 	dev_pm_opp_of_remove_table(mpp->dev);
 
@@ -1106,9 +1134,10 @@ static int rkvdec2_devfreq_remove(struct mpp_dev *mpp)
 
 	if (dec->mdev_info)
 		rockchip_system_monitor_unregister(dec->mdev_info);
-	if (dec->devfreq)
+	if (dec->devfreq) {
 		devfreq_unregister_opp_notifier(mpp->dev, dec->devfreq);
-	devfreq_remove_governor(&devfreq_vdec2_ondemand);
+		vdec2_devfreq_del_governor();
+	}
 	rockchip_uninit_opp_table(mpp->dev, &dec->opp_info);
 
 	return 0;

@@ -4294,6 +4294,15 @@
 		};
 	};
 
+	vdec_opp_table: vdec-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <750000 750000 850000>;
+		};
+	};
+
 	rkvdec_ccu: rkvdec-ccu@fdc30000 {
 		compatible = "rockchip,rkv-decoder-v2-ccu";
 		reg = <0x0 0xfdc30000 0x0 0x100>;
@@ -4346,6 +4355,7 @@
 				    <138 13056>, <142 291584>;
 		rockchip,rcb-min-width = <512>;
 		power-domains = <&power RK3588_PD_RKVDEC0>;
+		operating-points-v2 = <&vdec_opp_table>;
 		status = "disabled";
 	};
 
@@ -4400,6 +4410,7 @@
 				    <138 13056>, <142 291584>;
 		rockchip,rcb-min-width = <512>;
 		power-domains = <&power RK3588_PD_RKVDEC1>;
+		operating-points-v2 = <&vdec_opp_table>;
 		status = "disabled";
 	};
 
