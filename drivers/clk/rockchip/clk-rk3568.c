@@ -445,7 +445,7 @@ static struct rockchip_clk_branch rk3568_clk_branches[] __initdata = {
 	COMPOSITE_NOMUX(0, "gpll_400m", "gpll", CLK_IGNORE_UNUSED,
 			RK3568_CLKSEL_CON(75), 0, 5, DFLAGS,
 			RK3568_CLKGATE_CON(35), 0, GFLAGS),
-	COMPOSITE_NOMUX(0, "gpll_300m", "gpll", CLK_IGNORE_UNUSED,
+	COMPOSITE_NOMUX(GPLL_300M, "gpll_300m", "gpll", CLK_IGNORE_UNUSED,
 			RK3568_CLKSEL_CON(75), 8, 5, DFLAGS,
 			RK3568_CLKGATE_CON(35), 1, GFLAGS),
 	COMPOSITE_NOMUX(0, "gpll_200m", "gpll", CLK_IGNORE_UNUSED,

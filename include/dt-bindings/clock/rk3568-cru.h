@@ -485,6 +485,7 @@
 #define I2S1_MCLK_TX_IOE	422
 #define I2S2_MCLK_IOE		423
 #define I2S3_MCLK_IOE		424
+#define GPLL_300M		425
 
 #define PCLK_CORE_PVTM		450
 
