@@ -159,7 +159,16 @@
 
 /* Other config */
 #define JD_RST_PIN_FUNC
-/*#define JD_SMART_WAKEUP*/
+#define JD_SMART_WAKEUP
+/*
+ * Coordinate axis configuration.
+ * Keep the touchscreen in its native 800x1280 sensor orientation. GNOME/mutter
+ * already applies the 90-degree output rotation (logical 1280x800) to libinput
+ * touch coordinates; swapping X/Y in the driver rotates them a second time and
+ * makes the axes transpose on screen.
+ */
+/* #define JD_SWAP_XY */
+/* #define JD_SWAP_XY_INVERT_X */
 /* #define JD_SYS_CLASS_SMWP_EN */
 /* #define JD_HIGH_SENSITIVITY */
 /* #define JD_ROTATE_BORDER */
@@ -351,6 +360,7 @@ struct jadard_ts_data {
     struct device *dev;
     struct input_dev *input_dev;
     struct input_dev *stylus_dev;
+    struct input_dev *wake_dev;
     struct i2c_client *client;
     struct jadard_platform_data *pdata;
     struct mutex rw_lock;

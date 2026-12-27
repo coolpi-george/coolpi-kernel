@@ -1,6 +1,7 @@
 #include "jadard_platform.h"
 #include "jadard_common.h"
 #include "jadard_module.h"
+#include <linux/rockchip-panel-notifier.h>
 
 struct jadard_module_fp g_module_fp;
 struct jadard_ts_data *pjadard_ts_data = NULL;
@@ -104,6 +105,8 @@ bool proc_smwp_send_flag = false;
 struct proc_dir_entry *jadard_proc_SMWP_file = NULL;
 #define JADARD_PROC_GESTURE_FILE "GESTURE"
 struct proc_dir_entry *jadard_proc_GESTURE_file = NULL;
+#define JADARD_PROC_LCDSLEEP_FILE "LCDSLEEP"
+struct proc_dir_entry *jadard_proc_LCDSLEEP_file = NULL;
 #endif
 
 #ifdef JD_HIGH_SENSITIVITY
@@ -588,13 +591,17 @@ static void jadard_wake_event_report(void)
     JD_I("%s: Entering\n", __func__);
 
     if (event_chk > 0) {
-        JD_I("%s SMART WAKEUP KEY event %d press\n", __func__, event_chk);
-        input_report_key(pjadard_ts_data->input_dev, event_chk, 1);
-        input_sync(pjadard_ts_data->input_dev);
+        struct input_dev *wake_dev = pjadard_ts_data->wake_dev ?
+            pjadard_ts_data->wake_dev : pjadard_ts_data->input_dev;
+
+        JD_I("%s SMART WAKEUP KEY event %d press (dev=%s)\n", __func__, event_chk,
+            pjadard_ts_data->wake_dev ? "jadard-touch-wake" : "touchscreen");
+        input_report_key(wake_dev, event_chk, 1);
+        input_sync(wake_dev);
 
         JD_I("%s SMART WAKEUP KEY event %d release\n", __func__, event_chk);
-        input_report_key(pjadard_ts_data->input_dev, event_chk, 0);
-        input_sync(pjadard_ts_data->input_dev);
+        input_report_key(wake_dev, event_chk, 0);
+        input_sync(wake_dev);
         pjadard_host_data->SMWP_event_chk = 0;
     }
 
@@ -608,6 +615,17 @@ static void jadard_wake_event_parse(struct jadard_ts_data *ts, int ts_status)
 
     JD_I("%s: Entering, ts_status=%d, wake_event=0x%02x\n", __func__, ts_status, wake_event);
 
+    /* Some JD9366T firmware reports double-tap as 0x81; map it to wake key too */
+    if (wake_event == 0x81) {
+        pjadard_host_data->SMWP_event_chk = ts->gesture_cust_en[0] ? KEY_WAKEUP : 0;
+        if (pjadard_host_data->SMWP_event_chk) {
+            JD_I("%s: exit LPWG gesture mode before panel wake\n", __func__);
+            g_module_fp.fp_set_SMWP_enable(false);
+        }
+        JD_I("%s:end, SMWP_event_chk=%d\n", __func__, pjadard_host_data->SMWP_event_chk);
+        return;
+    }
+
     for (i = 0; i < JD_GEST_SUP_NUM; i++) {
         if (wake_event == jd_gest_event[i]) {
             if (ts->gesture_cust_en[i]) {
@@ -617,6 +635,11 @@ static void jadard_wake_event_parse(struct jadard_ts_data *ts, int ts_status)
             }
             break;
         }
+    }
+
+    if (pjadard_host_data->SMWP_event_chk) {
+        JD_I("%s: exit LPWG gesture mode before panel wake\n", __func__);
+        g_module_fp.fp_set_SMWP_enable(false);
     }
 
     JD_I("%s:end, SMWP_event_chk=%d\n", __func__, pjadard_host_data->SMWP_event_chk);
@@ -893,6 +916,9 @@ static int jadard_parse_report_points(struct jadard_ts_data *ts, int ts_status)
 {
     uint8_t *pCoord_info = NULL;
     int x, y, w, i;
+    #ifdef JD_SWAP_XY
+    int raw_x;
+#endif
     int p_x, p_y, p_w;
     int8_t p_tilt_x, p_tilt_y;
     uint8_t p_hover, p_btn, p_btn2, p_id_sel;
@@ -922,6 +948,16 @@ static int jadard_parse_report_points(struct jadard_ts_data *ts, int ts_status)
                 pCoord_info = pjadard_report_data->touch_coord_info + (JD_FINGER_DATA_SIZE * i);
                 x = (uint16_t)(pCoord_info[0] << 8 | pCoord_info[1]);
                 y = (uint16_t)(pCoord_info[2] << 8 | pCoord_info[3]);
+                #ifdef JD_SWAP_XY
+                /* Exchange raw X/Y axes */
+                raw_x = x;
+                x = y;
+                y = raw_x;
+#ifdef JD_SWAP_XY_INVERT_X
+                /* Panel mounted 90 degrees from the 1280x800 logical display */
+                x = ts->pdata->abs_y_max - 1 - x;
+#endif
+#endif
                 w = pCoord_info[4]; /* Max:255 Min:0 */
     #ifdef JD_SANSUMG_PALM_EN
                 pPalm_info = pjadard_report_data->touch_palm_info + (JD_PALM_DATA_SIZE * i);
@@ -932,8 +968,13 @@ static int jadard_parse_report_points(struct jadard_ts_data *ts, int ts_status)
             }
     #endif
             pjadard_host_data->id[i] = i;
+            #ifdef JD_SWAP_XY
+            if ((x >= 0 && x < ts->pdata->abs_y_max) &&
+                (y >= 0 && y < ts->pdata->abs_x_max)) {
+#else
             if ((x >= 0 && x <= ts->pdata->abs_x_max) &&
                 (y >= 0 && y <= ts->pdata->abs_y_max)) {
+#endif
                 /* Set touch event */
                 if (pjadard_host_data->x[i] == 0xFFFF) {
                     pjadard_host_data->event[i] = JD_DOWN_EVENT;
@@ -1875,6 +1916,32 @@ static struct file_operations jadard_proc_SMWP_ops = {
 };
 #endif
 
+static ssize_t jadard_LCDSLEEP_read(struct file *file, char *buf,
+                                  size_t len, loff_t *pos)
+{
+    uint8_t status = 0xFF;
+    char tmp[64];
+    int n;
+
+    if (*pos)
+        return 0;
+    if (g_module_fp.fp_APP_GetLcdSleep)
+        g_module_fp.fp_APP_GetLcdSleep(&status);
+    n = scnprintf(tmp, sizeof(tmp), "lcd_sleep_status = 0x%02x (%s)\n",
+                  status, status == JD_LCD_STATUS_SLEEP_IN ? "SLEEP_IN" :
+                  (status == JD_LCD_STATUS_SLEEP_OUT ? "SLEEP_OUT" : "UNKNOWN"));
+    if (len < n)
+        return -ENOMEM;
+    if (copy_to_user(buf, tmp, n))
+        return -EFAULT;
+    *pos += n;
+    return n;
+}
+
+static struct proc_ops jadard_proc_LCDSLEEP_ops = {
+    .proc_read = jadard_LCDSLEEP_read,
+};
+
 static ssize_t jadard_GESTURE_read(struct file *file, char *buf,
                                   size_t len, loff_t *pos)
 {
@@ -2042,39 +2109,42 @@ static void jd_gesture_node_init(void)
     jd_gesture_class = class_create(THIS_MODULE, "gesture");
     if (IS_ERR(jd_gesture_class)) {
         JD_E("Failed to create class (gesture)!\n");
+        jd_gesture_class = NULL;
+        return;
     }
 
     jd_SMWP_dev = device_create(jd_gesture_class, NULL, 0, NULL, "jd_SMWP");
     if (IS_ERR(jd_SMWP_dev)) {
         JD_E("Failed to create device (jd_SMWP_dev)!\n");
-    }
-
-    if (device_create_file(jd_SMWP_dev, &jd_SMWP_attr) < 0)
+        jd_SMWP_dev = NULL;
+    } else if (device_create_file(jd_SMWP_dev, &jd_SMWP_attr) < 0) {
         JD_E("Failed to create device file (%s)!\n", jd_SMWP_attr.attr.name);
+    }
 
     jd_GESTURE_dev = device_create(jd_gesture_class, NULL, 0, NULL, "jd_GESTURE");
     if (IS_ERR(jd_GESTURE_dev)) {
         JD_E("Failed to create device (jd_GESTURE_dev)!\n");
-    }
-
-    if (device_create_file(jd_GESTURE_dev, &jd_GESTURE_attr) < 0)
+        jd_GESTURE_dev = NULL;
+    } else if (device_create_file(jd_GESTURE_dev, &jd_GESTURE_attr) < 0) {
         JD_E("Failed to create device file (%s)!\n", jd_GESTURE_attr.attr.name);
+    }
 }
 
 static void jd_gesture_node_remove(void)
 {
     if (jd_SMWP_dev) {
         device_remove_file(jd_SMWP_dev, &jd_SMWP_attr);
+        device_unregister(jd_SMWP_dev);
         jd_SMWP_dev = NULL;
     }
 
     if (jd_GESTURE_dev) {
         device_remove_file(jd_GESTURE_dev, &jd_GESTURE_attr);
+        device_unregister(jd_GESTURE_dev);
         jd_GESTURE_dev = NULL;
     }
 
     if (jd_gesture_class) {
-        device_destroy(jd_gesture_class, 0);
         class_destroy(jd_gesture_class);
         jd_gesture_class = NULL;
     }
@@ -2591,6 +2661,13 @@ int jadard_common_proc_init(void)
         JD_E(" %s: proc GESTURE file create failed!\n", __func__);
         goto fail;
     }
+
+    jadard_proc_LCDSLEEP_file = proc_create(JADARD_PROC_LCDSLEEP_FILE, S_IRUGO,
+                                          pjadard_touch_proc_dir, &jadard_proc_LCDSLEEP_ops);
+    if (jadard_proc_LCDSLEEP_file == NULL) {
+        JD_E(" %s: proc LCDSLEEP file create failed!\n", __func__);
+        goto fail;
+    }
 #endif
 
 #ifdef JD_HIGH_SENSITIVITY
@@ -2678,6 +2755,11 @@ void jadard_common_proc_deinit(void)
         remove_proc_entry(JADARD_PROC_SMWP_FILE, pjadard_touch_proc_dir);
         jadard_proc_SMWP_file = NULL;
     }
+
+    if (jadard_proc_LCDSLEEP_file) {
+        remove_proc_entry(JADARD_PROC_LCDSLEEP_FILE, pjadard_touch_proc_dir);
+        jadard_proc_LCDSLEEP_file = NULL;
+    }
 #endif
 
 #ifdef CONFIG_TOUCHSCREEN_JADARD_SORTING
@@ -2712,11 +2794,7 @@ void jadard_common_proc_deinit(void)
 int jadard_input_register(struct jadard_ts_data *ts)
 {
     int ret = 0;
-#if defined(JD_SMART_WAKEUP)
-    int i;
-#endif
-
-    ret = jadard_dev_set(ts);
+ret = jadard_dev_set(ts);
     if (ret < 0) {
         JD_E("%s, input device set fail!\n", __func__);
         return JD_INPUT_REG_FAIL;
@@ -2733,9 +2811,10 @@ int jadard_input_register(struct jadard_ts_data *ts)
 #endif
 
 #if defined(JD_SMART_WAKEUP)
-    for (i = 0; i < JD_GEST_SUP_NUM; i++) {
-        set_bit(jd_gest_key_def[i], ts->input_dev->keybit);
-    }
+    /* Do not put KEY_WAKEUP on the touchscreen input device: libinput routes
+     * key events from a pure touchscreen oddly and GNOME ignores the wake
+     * key. Register a separate keyboard-class device for gesture wake so it
+     * wakes the display without adding pointer/mouse capabilities. */
 #endif
 
 #ifdef JD_PROTOCOL_A
@@ -2748,12 +2827,21 @@ int jadard_input_register(struct jadard_ts_data *ts)
     input_mt_init_slots(ts->input_dev, pjadard_ic_data->JD_MAX_PT);
 #endif
 #endif
+    #ifdef JD_SWAP_XY
+    JD_I("input_set_abs_params: min_x %d, max_x %d, min_y %d, max_y %d (JD_SWAP_XY)\n",
+        ts->pdata->abs_x_min, ts->pdata->abs_y_max - 1, ts->pdata->abs_y_min, ts->pdata->abs_x_max - 1);
+    input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, ts->pdata->abs_x_min, ts->pdata->abs_y_max - 1,
+                            ts->pdata->abs_x_fuzz, 0);
+    input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, ts->pdata->abs_y_min, ts->pdata->abs_x_max - 1,
+                            ts->pdata->abs_y_fuzz, 0);
+#else
     JD_I("input_set_abs_params: min_x %d, max_x %d, min_y %d, max_y %d\n",
         ts->pdata->abs_x_min, ts->pdata->abs_x_max - 1, ts->pdata->abs_y_min, ts->pdata->abs_y_max - 1);
     input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, ts->pdata->abs_x_min, ts->pdata->abs_x_max - 1,
                             ts->pdata->abs_x_fuzz, 0);
     input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, ts->pdata->abs_y_min, ts->pdata->abs_y_max - 1,
                             ts->pdata->abs_y_fuzz, 0);
+#endif
     input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, ts->pdata->abs_pressure_min,
                             ts->pdata->abs_pressure_max, ts->pdata->abs_pressure_fuzz, 0);
 #ifdef JD_SANSUMG_PALM_EN
@@ -2777,6 +2865,30 @@ int jadard_input_register(struct jadard_ts_data *ts)
         input_free_device(ts->input_dev);
         return JD_INPUT_REG_FAIL;
     }
+
+#if defined(JD_SMART_WAKEUP)
+    ts->wake_dev = input_allocate_device();
+    if (ts->wake_dev) {
+        ts->wake_dev->name = "jadard-touch-wake";
+        ts->wake_dev->phys = "jadard-wake/input0";
+        ts->wake_dev->id.bustype = BUS_I2C;
+        ts->wake_dev->id.vendor = 0x0001;
+        ts->wake_dev->id.product = 0x0001;
+        ts->wake_dev->id.version = 0x0100;
+        set_bit(EV_SYN, ts->wake_dev->evbit);
+        set_bit(EV_KEY, ts->wake_dev->evbit);
+        set_bit(KEY_WAKEUP, ts->wake_dev->keybit);
+        if (input_register_device(ts->wake_dev) == 0) {
+            JD_I("%s: wake key input device registered.\n", __func__);
+        } else {
+            JD_E("%s: wake key input device register fail\n", __func__);
+            input_free_device(ts->wake_dev);
+            ts->wake_dev = NULL;
+        }
+    } else {
+        JD_E("%s: wake key input device allocate fail\n", __func__);
+    }
+#endif
 
     if (pjadard_ic_data->JD_STYLUS_EN) {
         set_bit(EV_SYN, ts->stylus_dev->evbit);
@@ -3031,12 +3143,79 @@ static void jadard_esd_check(struct work_struct *work)
 }
 #endif
 
+#ifdef JD_SMART_WAKEUP
+/* HMI10-WJB: after DPMS off/on, re-send DISPOFF/sleep-in/sleep-out/DISPON
+ * over DBIC once DSI video is streaming so the panel leaves sleep cleanly.
+ */
+static struct delayed_work jadard_lcd_display_on_work;
+
+static void jadard_panel_lcd_display_on_work(struct work_struct *work)
+{
+    struct jadard_ts_data *ts = pjadard_ts_data;
+
+    if (ts == NULL)
+        return;
+
+    if (ts->suspended)
+        jadard_chip_common_resume(ts);
+}
+
+static int jadard_rockchip_panel_notify(struct notifier_block *nb,
+                    unsigned long action, void *data)
+{
+    struct jadard_ts_data *ts = pjadard_ts_data;
+
+    if (ts == NULL)
+        return NOTIFY_DONE;
+
+    if (action == PANEL_PRE_DISABLE) {
+        JD_I("%s: panel pre disable, TP suspend\n", __func__);
+        cancel_delayed_work(&jadard_lcd_display_on_work);
+        jadard_chip_common_suspend(ts);
+    } else if (action == PANEL_ENABLED) {
+        JD_I("%s: panel enabled, schedule TP resume/display work\n", __func__);
+        schedule_delayed_work(&jadard_lcd_display_on_work, msecs_to_jiffies(200));
+    }
+
+    return NOTIFY_OK;
+}
+
+static struct notifier_block jadard_panel_notifier = {
+    .notifier_call = jadard_rockchip_panel_notify,
+};
+
+static void jadard_panel_notifier_register_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(jadard_panel_notifier_work, jadard_panel_notifier_register_work);
+
+static void jadard_panel_notifier_register_work(struct work_struct *work)
+{
+    struct jadard_ts_data *ts = pjadard_ts_data;
+    int ret;
+
+    if (!ts)
+        return;
+
+    ret = devm_rockchip_panel_notifier_register_client(ts->dev, &jadard_panel_notifier);
+    if (!ret) {
+        JD_I("%s: rockchip panel notifier registered\n", __func__);
+        return;
+    }
+
+    JD_E("%s: register rockchip panel notifier failed: %d\n", __func__, ret);
+    if (ret == -EPROBE_DEFER)
+        schedule_delayed_work(&jadard_panel_notifier_work, msecs_to_jiffies(200));
+}
+#endif
+
 int jadard_chip_common_init(void)
 {
     struct jadard_support_chip *ptr = g_module_fp.head_support_chip;
     struct jadard_support_chip *del_ptr = NULL;
     struct jadard_ts_data *ts = pjadard_ts_data;
     struct jadard_platform_data *pdata = NULL;
+#ifdef JD_SMART_WAKEUP
+    int i;
+#endif
     int err = 0;
 
     JD_I("%s: enter\n", __func__);
@@ -3181,7 +3360,9 @@ int jadard_chip_common_init(void)
 #endif
 
 #ifdef JD_SMART_WAKEUP
-    ts->SMWP_enable = false;
+    ts->SMWP_enable = true;
+    for (i = 0; i < JD_GEST_SUP_NUM; i++)
+        ts->gesture_cust_en[i] = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
     ts->ts_SMWP_wake_lock = wakeup_source_register(ts->dev, JADARD_common_NAME);
 #else
@@ -3220,6 +3401,18 @@ int jadard_chip_common_init(void)
         JD_E(" %s: jadard_ts_register_interrupt failed!\n", __func__);
         goto err_register_interrupt_failed;
     }
+
+#ifdef JD_SMART_WAKEUP
+    INIT_DELAYED_WORK(&jadard_lcd_display_on_work, jadard_panel_lcd_display_on_work);
+    err = devm_rockchip_panel_notifier_register_client(ts->dev, &jadard_panel_notifier);
+    if (err) {
+        JD_E(" %s: register rockchip panel notifier failed: %d, retry via delayed work\n", __func__, err);
+        if (err == -EPROBE_DEFER)
+            schedule_delayed_work(&jadard_panel_notifier_work, msecs_to_jiffies(200));
+    } else {
+        JD_I(" %s: rockchip panel notifier registered\n", __func__);
+    }
+#endif
 
 #if defined(JD_CONFIG_NODE)
     err = jadard_ts_filesys_create(ts);
@@ -3307,6 +3500,12 @@ err_report_data_init_failed:
 err_get_intr_bit_failed:
 #endif
     input_unregister_device(ts->input_dev);
+#ifdef JD_SMART_WAKEUP
+    if (ts->wake_dev) {
+        input_unregister_device(ts->wake_dev);
+        ts->wake_dev = NULL;
+    }
+#endif
     if (pjadard_ic_data->JD_STYLUS_EN) {
         input_unregister_device(ts->stylus_dev);
     }
@@ -3353,6 +3552,10 @@ void jadard_chip_common_deinit(void)
     struct jadard_ts_data *ts = pjadard_ts_data;
 
     JD_I("%s: enter\n", __func__);
+
+#ifdef JD_SMART_WAKEUP
+    cancel_delayed_work_sync(&jadard_lcd_display_on_work);
+#endif
 
 #if defined(JD_SMART_WAKEUP) && defined(JD_SYS_CLASS_SMWP_EN)
     jd_gesture_node_remove();
@@ -3411,7 +3614,18 @@ void jadard_chip_common_deinit(void)
     destroy_workqueue(ts->jadard_fb_wq);
 #endif /* JD_CONFIG_FB */
 
-    input_free_device(ts->input_dev);
+    input_unregister_device(ts->input_dev);
+    ts->input_dev = NULL;
+#ifdef JD_SMART_WAKEUP
+    if (ts->wake_dev) {
+        input_unregister_device(ts->wake_dev);
+        ts->wake_dev = NULL;
+    }
+#endif
+    if (ts->stylus_dev) {
+        input_unregister_device(ts->stylus_dev);
+        ts->stylus_dev = NULL;
+    }
 
 #ifdef JD_ESD_CHECK
     cancel_delayed_work_sync(&ts->work_esd_check);

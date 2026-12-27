@@ -1409,13 +1409,6 @@
 			rockchip,pins = <0 RK_PC7 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
-
-	gt9xx {
-		gt9xx_gpio: gt9xx-gpio {
-			rockchip,pins = <0 RK_PC1 RK_FUNC_GPIO &pcfg_pull_up>,
-					<0 RK_PC0 RK_FUNC_GPIO &pcfg_pull_none>;
-		};
-	};
 	
 	rk-modem {
 		lte_disable: lte-disable {

@@ -11,7 +11,7 @@
 #include <linux/regulator/consumer.h>
 #endif
 
-#define JADARD_common_NAME "jadard_tp"
+#define JADARD_common_NAME "jadard_tp_wake"
 #define JADARD_BUS_RETRY_TIMES 10
 
 #if defined(CONFIG_TOUCHSCREEN_JADARD_DEBUG)

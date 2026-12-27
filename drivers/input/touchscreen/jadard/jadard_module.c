@@ -257,7 +257,11 @@ static void jadard_mcu_log_touch_state(void)
 static void jadard_mcu_resume_set_func(bool suspended)
 {
 #ifdef JD_SMART_WAKEUP
-    g_module_fp.fp_set_SMWP_enable(pjadard_ts_data->SMWP_enable);
+    /* Re-arm LPWG gesture mode on suspend only. Resume must not write
+     * gesture_en while DSI video is active; gesture wake recovery uses
+     * hardware reset + panel init instead. */
+    if (suspended && pjadard_ts_data->SMWP_enable)
+        g_module_fp.fp_set_SMWP_enable(true);
 #endif
 #ifdef JD_USB_DETECT_GLOBAL
     jadard_cable_detect(true);
