@@ -107,9 +107,10 @@ deploy_libc_headers () {
 }
 
 version=$KERNELRELEASE
+debversion=${version%-g*}
 tmpdir=debian/linux-image
 dbg_dir=debian/linux-image-dbg
-packagename=linux-image
+packagename=linux-image-$debversion
 dbg_packagename=$packagename-dbg
 
 if [ "$ARCH" = "um" ] ; then
@@ -260,7 +261,7 @@ done
 if [ "$ARCH" != "um" ]; then
 	if is_enabled CONFIG_MODULES; then
 		deploy_kernel_headers debian/linux-headers
-		create_package linux-headers debian/linux-headers
+		create_package linux-headers-$debversion debian/linux-headers
 	fi
 
 	deploy_libc_headers debian/linux-libc-dev
