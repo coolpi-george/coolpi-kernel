@@ -7100,64 +7100,28 @@ __setup("rtleth=", mac_cmdline_opt);
 
 static int stmmac_get_mac_address(struct net_device *dev)
 {
-	int i = 0;
-	int j = 0;
-	//int k = 0;
-	u8 mac_addr[MAC_ADDR_LEN];
-	int temp = 0;
+	struct stmmac_priv *priv = netdev_priv(dev);
+	int i, j = 0;
+	u8 mac_addr[MAC_ADDR_LEN] = {0};
 
-	j = 0;
-        for (i = 0; i < MAC_ADDR_LEN; i++) {
-                mac_addr[i] = (u_phyaddr[j] << 4) | u_phyaddr[j+1];
-                j += 2;
-        }
-
-	temp = mac_addr[5] + 1;
-	if (temp > 0xff) {
-		mac_addr[5] = 0;
-		mac_addr[4] += 1;
-		temp = mac_addr[4] + 1;
-		if (temp > 0xff) {
-			mac_addr[4] = 0;
-			mac_addr[3] += 1;
-			temp = mac_addr[3] + 1;
-			if (temp > 0xff) {
-				mac_addr[3] = 0;
-				mac_addr[2] += 1;
-				temp = mac_addr[2] + 1;
-				if (temp > 0xff) {
-					mac_addr[2] = 0;
-					mac_addr[1] += 1;
-					temp = mac_addr[1] + 1;
-					if (temp > 0xff) {
-						mac_addr[1] = 0;
-						mac_addr[0] += 1;
-					} else {
-						mac_addr[0] += 1;
-					}
-				} else {
-					mac_addr[1] += 1;
-				}
-			} else {
-				mac_addr[2] += 1;
-			}
-		} else {
-			mac_addr[3] += 1;
-		}
+	if (priv->plat->get_eth_addr) {
+		priv->plat->get_eth_addr(priv->plat->bsp_priv, mac_addr);
 	} else {
-		mac_addr[5] += 1;
+		for (i = 0; i < MAC_ADDR_LEN; i++) {
+			mac_addr[i] = (u_phyaddr[j] << 4) | u_phyaddr[j + 1];
+			j += 2;
+		}
 	}
-	
+
+	if (!is_valid_ether_addr(mac_addr)) {
+		/* Keep an already valid DT/UMAC address if the MAC source is unavailable */
+		if (is_valid_ether_addr(dev->dev_addr))
+			return 0;
+		eth_hw_addr_random(dev);
+		return 0;
+	}
+
 	eth_hw_addr_set(dev, mac_addr);
-
-//   for (i = 0; i < MAC_ADDR_LEN; i++) {
-//	k = mac_addr[i];
-//	dev->dev_addr[i] = k;
-//
-
-        if (!is_valid_ether_addr(mac_addr)) {
-                eth_hw_addr_random(dev);
-	}
 
 	return 0;
 }

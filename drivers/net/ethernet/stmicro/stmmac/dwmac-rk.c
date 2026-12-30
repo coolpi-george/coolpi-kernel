@@ -12,6 +12,7 @@
 #include <linux/clk.h>
 #include <linux/phy.h>
 #include <linux/phy/phy.h>
+#include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/gpio.h>
 #include <linux/module.h>
@@ -51,6 +52,7 @@ struct rk_priv_data {
 	struct platform_device *pdev;
 	phy_interface_t phy_iface;
 	int id;
+	int mac_slot;
 	struct regulator *regulator;
 	bool suspended;
 	const struct rk_gmac_ops *ops;
@@ -2642,6 +2644,22 @@ static int rk_gmac_phy_power_on(struct rk_priv_data *bsp_priv, bool enable)
 	return 0;
 }
 
+static int rk_gmac_get_mac_slot(struct device_node *np)
+{
+	struct device_node *cur;
+	int slot = 0;
+
+	for_each_node_by_name(cur, "ethernet") {
+		if (!of_device_is_available(cur))
+			continue;
+		if (cur == np)
+			return slot;
+		slot++;
+	}
+
+	return slot;
+}
+
 static struct rk_priv_data *rk_gmac_setup(struct platform_device *pdev,
 					  struct plat_stmmacenet_data *plat,
 					  const struct rk_gmac_ops *ops)
@@ -2674,6 +2692,13 @@ static struct rk_priv_data *rk_gmac_setup(struct platform_device *pdev,
 			}
 			i++;
 		}
+	}
+
+	bsp_priv->mac_slot = rk_gmac_get_mac_slot(dev->of_node);
+	if (bsp_priv->mac_slot >= MAX_ETH) {
+		dev_warn(dev, "ethernet slot %d exceeds vendor MAC slots, use slot %d\n",
+			 bsp_priv->mac_slot, MAX_ETH - 1);
+		bsp_priv->mac_slot = MAX_ETH - 1;
 	}
 
 	bsp_priv->regulator = devm_regulator_get(dev, "phy");
@@ -2969,40 +2994,32 @@ static void rk_get_eth_addr(void *priv, unsigned char *addr)
 	struct rk_priv_data *bsp_priv = priv;
 	struct device *dev = &bsp_priv->pdev->dev;
 	unsigned char ethaddr[ETH_ALEN * MAX_ETH] = {0};
-	int ret, id = bsp_priv->id;
+	int ret, slot = bsp_priv->mac_slot;
+	int i;
 
-	if (is_valid_ether_addr(addr))
-		goto out;
-
-	if (id < 0 || id >= MAX_ETH) {
-		dev_err(dev, "%s: Invalid ethernet bus id %d\n", __func__, id);
+	if (slot < 0 || slot >= MAX_ETH) {
+		dev_err(dev, "%s: Invalid ethernet MAC slot %d\n", __func__, slot);
+		memset(addr, 0, ETH_ALEN);
 		return;
 	}
 
-	ret = rk_vendor_read(LAN_MAC_ID, ethaddr, ETH_ALEN * MAX_ETH);
-	if (ret <= 0 ||
-	    !is_valid_ether_addr(&ethaddr[id * ETH_ALEN])) {
-		dev_err(dev, "%s: rk_vendor_read eth mac address failed (%d)\n",
-			__func__, ret);
-		eth_random_addr(&ethaddr[id * ETH_ALEN]);
-		memcpy(addr, &ethaddr[id * ETH_ALEN], ETH_ALEN);
-		dev_err(dev, "%s: generate random eth mac address: %pM\n", __func__, addr);
-
-		ret = rk_vendor_write(LAN_MAC_ID, ethaddr, ETH_ALEN * MAX_ETH);
-		if (ret != 0)
-			dev_err(dev, "%s: rk_vendor_write eth mac address failed (%d)\n",
-				__func__, ret);
-
-		ret = rk_vendor_read(LAN_MAC_ID, ethaddr, ETH_ALEN * MAX_ETH);
-		if (ret != ETH_ALEN * MAX_ETH)
-			dev_err(dev, "%s: id: %d rk_vendor_read eth mac address failed (%d)\n",
-				__func__, id, ret);
-	} else {
-		memcpy(addr, &ethaddr[id * ETH_ALEN], ETH_ALEN);
+	/* vendor storage is initialized asynchronously by a kthread */
+	if (IS_ENABLED(CONFIG_ROCKCHIP_VENDOR_STORAGE)) {
+		for (i = 0; i < 600 && !is_rk_vendor_ready(); i++)
+			msleep(10);
 	}
 
-out:
-	dev_err(dev, "%s: mac address: %pM\n", __func__, addr);
+	ret = rk_vendor_read(LAN_MAC_ID, ethaddr, sizeof(ethaddr));
+	if (ret < (slot + 1) * ETH_ALEN ||
+	    !is_valid_ether_addr(&ethaddr[slot * ETH_ALEN])) {
+		dev_err(dev, "%s: ethernet slot %d: failed to read valid MAC from vendor storage (%d)\n",
+			__func__, slot, ret);
+		memset(addr, 0, ETH_ALEN);
+		return;
+	}
+
+	memcpy(addr, &ethaddr[slot * ETH_ALEN], ETH_ALEN);
+	dev_info(dev, "%s: ethernet slot %d mac address: %pM\n", __func__, slot, addr);
 }
 
 static int rk_gmac_probe(struct platform_device *pdev)
@@ -3184,7 +3201,18 @@ static struct platform_driver rk_gmac_dwmac_driver = {
 		.of_match_table = rk_gmac_dwmac_match,
 	},
 };
-module_platform_driver(rk_gmac_dwmac_driver);
+/* Register after device_initcall_sync so vendor storage has started. */
+static int __init rk_gmac_dwmac_init(void)
+{
+	return platform_driver_register(&rk_gmac_dwmac_driver);
+}
+late_initcall(rk_gmac_dwmac_init);
+
+static void __exit rk_gmac_dwmac_exit(void)
+{
+	platform_driver_unregister(&rk_gmac_dwmac_driver);
+}
+module_exit(rk_gmac_dwmac_exit);
 
 MODULE_AUTHOR("Chen-Zhi (Roger Chen) <roger.chen@rock-chips.com>");
 MODULE_DESCRIPTION("Rockchip RK3288 DWMAC specific glue layer");
