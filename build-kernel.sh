@@ -8,6 +8,7 @@ K_SRC=`pwd`
 ARCH_TYPE=$1
 
 CFG="coolpi_linux_defconfig"
+export LOCALVERSION=
 
 case "$ARCH_TYPE" in
 arm64|aarch64)
